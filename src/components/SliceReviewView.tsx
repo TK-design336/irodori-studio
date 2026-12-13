@@ -168,6 +168,7 @@ export function SliceReviewView({
   const [playDur, setPlayDur] = useState(0);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  const [autoFixRunning, setAutoFixRunning] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
   const listParentRef = useRef<HTMLDivElement>(null);
@@ -183,50 +184,65 @@ export function SliceReviewView({
   const exclusionsRef = useRef(exclusions);
   exclusionsRef.current = exclusions;
 
-  const load = useCallback(async () => {
-    setStatus("指標を読み込み中…");
-    try {
-      const metrics = await invoke<{
-        slices?: SliceMetricsRow[];
-        speakerSimHistogram?: number[];
-      }>("load_slice_review_metrics_cmd", { jobDir });
-      const excl = await invoke<Record<string, ExclusionMeta>>(
-        "load_slice_review_exclusions_cmd",
-        { jobDir },
-      );
-      const log = await invoke<{
-        mode?: string;
-        excludedCount?: number;
-        byAspect?: Record<string, number>;
-      }>("load_slice_review_log_cmd", { jobDir });
-      const af = await invoke<{
-        changedCount?: number;
-        total?: number;
-        backupDir?: string;
-        batch?: {
-          reverb?: boolean;
-          muffle?: boolean;
-          medianC50?: number;
-          medianRt60?: number;
-        };
-      }>("load_slice_autofix_log_cmd", { jobDir });
-      const rawSlices = Array.isArray(metrics?.slices) ? metrics.slices : [];
-      setSlices(rawSlices);
-      setHist(
-        Array.isArray(metrics?.speakerSimHistogram)
-          ? metrics.speakerSimHistogram
-          : [],
-      );
-      setExclusions(excl && typeof excl === "object" ? excl : {});
-      setReviewLog(log || null);
-      setAutoFixLog(
-        af && typeof af === "object" && typeof af.total === "number" ? af : null,
-      );
-      setStatus("");
-    } catch (e) {
-      setStatus(String(e));
-    }
-  }, [jobDir]);
+  const load = useCallback(
+    async (opts?: { keepExclusions?: Record<string, ExclusionMeta> }) => {
+      setStatus("指標を読み込み中…");
+      try {
+        const metrics = await invoke<{
+          slices?: SliceMetricsRow[];
+          speakerSimHistogram?: number[];
+        }>("load_slice_review_metrics_cmd", { jobDir });
+        const excl = await invoke<Record<string, ExclusionMeta>>(
+          "load_slice_review_exclusions_cmd",
+          { jobDir },
+        );
+        const log = await invoke<{
+          mode?: string;
+          excludedCount?: number;
+          byAspect?: Record<string, number>;
+        }>("load_slice_review_log_cmd", { jobDir });
+        const af = await invoke<{
+          changedCount?: number;
+          total?: number;
+          backupDir?: string;
+          batch?: {
+            reverb?: boolean;
+            muffle?: boolean;
+            medianC50?: number;
+            medianRt60?: number;
+          };
+        }>("load_slice_autofix_log_cmd", { jobDir });
+        const rawSlices = Array.isArray(metrics?.slices) ? metrics.slices : [];
+        setSlices(rawSlices);
+        setHist(
+          Array.isArray(metrics?.speakerSimHistogram)
+            ? metrics.speakerSimHistogram
+            : [],
+        );
+        const nextExcl =
+          opts?.keepExclusions ??
+          (excl && typeof excl === "object" ? excl : {});
+        setExclusions(nextExcl);
+        exclusionsRef.current = nextExcl;
+        if (opts?.keepExclusions && !readOnly) {
+          await invoke("save_slice_review_exclusions_cmd", {
+            jobDir,
+            exclusions: opts.keepExclusions,
+          });
+        }
+        setReviewLog(log || null);
+        setAutoFixLog(
+          af && typeof af === "object" && typeof af.total === "number"
+            ? af
+            : null,
+        );
+        setStatus("");
+      } catch (e) {
+        setStatus(String(e));
+      }
+    },
+    [jobDir, readOnly],
+  );
 
   useEffect(() => {
     void load();
@@ -761,6 +777,51 @@ export function SliceReviewView({
     return bins.map((c) => c / max);
   }, [hist]);
 
+  const runAutoFixNow = async () => {
+    if (readOnly || busy) return;
+    const already = autoFixedCount > 0;
+    const ok = window.confirm(
+      already
+        ? "このジョブの全スライスに Auto Fix をかけ直し、指標を作り直します。フラグと除外はそのまま残ります。行ごとに処理前の音へ戻せます。続けますか？"
+        : "このジョブの全スライスに Auto Fix をかけ、指標を作り直します。フラグと除外はそのまま残ります。行ごとに処理前の音へ戻せます。続けますか？",
+    );
+    if (!ok) return;
+    const saved = { ...exclusionsRef.current };
+    setBusy(true);
+    setAutoFixRunning(true);
+    setAutoPlay(false);
+    stopAudio();
+    setStatus("フラグを保存して Auto Fix を実行中…");
+    try {
+      await invoke("save_slice_review_exclusions_cmd", {
+        jobDir,
+        exclusions: saved,
+      });
+      const af = await invoke<{
+        changedCount?: number;
+        total?: number;
+      }>("run_slice_autofix_cmd", { jobDir });
+      await load({ keepExclusions: saved });
+      const n = af?.changedCount ?? 0;
+      const total = af?.total ?? slices.length;
+      setStatus(
+        n > 0
+          ? `Auto Fix 完了: ${n}/${total} 件を処理しました（フラグは保持）`
+          : `Auto Fix 完了: 変更対象はありませんでした（フラグは保持）`,
+      );
+    } catch (e) {
+      setStatus(String(e));
+      try {
+        await load({ keepExclusions: saved });
+      } catch {
+        /* keep error status */
+      }
+    } finally {
+      setAutoFixRunning(false);
+      setBusy(false);
+    }
+  };
+
   const continueTraining = async () => {
     if (readOnly) {
       onCancel();
@@ -840,7 +901,7 @@ export function SliceReviewView({
             </span>
           </span>
         </div>
-        {autoFixLog && (autoFixLog.changedCount ?? autoFixedCount) > 0 && (
+        {autoFixLog && (autoFixLog.changedCount ?? autoFixedCount) > 0 ? (
           <p className="hint">
             Auto Fix: {autoFixLog.changedCount ?? autoFixedCount}/
             {autoFixLog.total ?? slices.length} 件を処理
@@ -854,6 +915,12 @@ export function SliceReviewView({
               : ""}
             。行の Auto Fix を切り替えて聞き比べできます。
           </p>
+        ) : (
+          !readOnly && (
+            <p className="hint">
+              このジョブにはまだ Auto Fix がかかっていません。下のボタンから今かけられます（フラグは残ります）。
+            </p>
+          )
         )}
         {reviewLog && reviewLog.mode === "auto" && (
           <p className="param-altered-hint slice-review-auto-banner">
@@ -1029,6 +1096,20 @@ export function SliceReviewView({
           {!readOnly && (
             <button type="button" onClick={applyExcludedFromFlags}>
               フラグ済みを一括除外
+            </button>
+          )}
+          {!readOnly && (
+            <button
+              type="button"
+              disabled={busy || slices.length === 0}
+              onClick={() => void runAutoFixNow()}
+              title={
+                autoFixedCount > 0
+                  ? "設定の Auto Fix 内容で全スライスにかけ直します。フラグと除外は残ります"
+                  : "設定の Auto Fix 内容で全スライスにかけます。フラグと除外は残ります"
+              }
+            >
+              {autoFixedCount > 0 ? "Auto Fix をかけ直す" : "Auto Fix をかける"}
             </button>
           )}
           {autoFixedCount > 0 && !readOnly && (
@@ -1215,13 +1296,15 @@ export function SliceReviewView({
               disabled={busy}
               onClick={() => void continueTraining()}
             >
-              {busy
-                ? "続行中…"
-                : `学習を続ける（残り ${remainingCount} 件${
-                    autoFixOffCount > 0
-                      ? ` · 処理前 ${autoFixOffCount}`
-                      : ""
-                  }）`}
+              {autoFixRunning
+                ? "Auto Fix 実行中…"
+                : busy
+                  ? "続行中…"
+                  : `学習を続ける（残り ${remainingCount} 件${
+                      autoFixOffCount > 0
+                        ? ` · 処理前 ${autoFixOffCount}`
+                        : ""
+                    }）`}
             </button>
           )}
           <button type="button" disabled={busy} onClick={onCancel}>

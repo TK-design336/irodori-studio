@@ -91,6 +91,38 @@ export function IconMic({ size = 15, className }: IconProps) {
   );
 }
 
+/** Lucide-style speaker icon (muted = crossed) */
+export function IconVolume({
+  size = 15,
+  className,
+  muted = false,
+}: IconProps & { muted?: boolean }) {
+  return (
+    <svg
+      className={className}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+      {muted ? (
+        <>
+          <line x1="22" x2="16" y1="9" y2="15" />
+          <line x1="16" x2="22" y1="9" y2="15" />
+        </>
+      ) : (
+        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+      )}
+    </svg>
+  );
+}
+
 /** Lucide-style trash icon */
 export function IconTrash({ size = 15, className }: IconProps) {
   return (

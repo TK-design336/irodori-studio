@@ -14,7 +14,7 @@ static BUNDLED_FFPROBE: OnceLock<PathBuf> = OnceLock::new();
 
 pub const MISSING_FFMPEG_MSG: &str = "同梱の ffmpeg が見つかりません";
 
-/// Per-engine path bundle (v3 and v4 keep separate roots / checkpoints / embeddings).
+/// Per-engine path bundle (v3 / v4 / v5 keep separate roots / checkpoints / embeddings).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionPathSettings {
@@ -27,7 +27,7 @@ pub struct VersionPathSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
-    /// `"v3"` | `"v4"` — selects which path profile is active.
+    /// `"v3"` | `"v4"` | `"v5"` — selects which path profile is active.
     #[serde(default = "default_irodori_version")]
     pub irodori_version: String,
     /// v4 checkpoint family: `rf` (v4.1 / v4) or `mf` (v4.1-Small-MF).
@@ -41,6 +41,8 @@ pub struct AppSettings {
     pub paths_v3: VersionPathSettings,
     #[serde(default = "default_paths_v4")]
     pub paths_v4: VersionPathSettings,
+    #[serde(default = "default_paths_v5")]
+    pub paths_v5: VersionPathSettings,
     pub model_precision: String,
     pub codec_precision: String,
     pub model_device: String,
@@ -560,7 +562,9 @@ fn hf_hub_roots() -> Vec<PathBuf> {
 }
 
 fn hf_repos_for_version(version: &str, v4_model: &str) -> &'static [&'static str] {
-    if version.eq_ignore_ascii_case("v4") && normalize_v4_model(v4_model) == "mf" {
+    if version.eq_ignore_ascii_case("v5") {
+        &["Aratako/Irodori-TTS-v5-Small"]
+    } else if version.eq_ignore_ascii_case("v4") && normalize_v4_model(v4_model) == "mf" {
         &["Aratako/Irodori-TTS-v4.1-Small-MF"]
     } else if version.eq_ignore_ascii_case("v4") {
         &[
@@ -609,16 +613,24 @@ fn hub_dir_matches_version(dir_name: &str, version: &str, v4_model: &str) -> boo
         return false;
     }
     let mf = is_mf_checkpoint_name(&n);
-    if version.eq_ignore_ascii_case("v4") {
-        n.contains("v4") && (normalize_v4_model(v4_model) == "mf") == mf
+    if version.eq_ignore_ascii_case("v5") {
+        n.contains("v5") && !mf
+    } else if version.eq_ignore_ascii_case("v4") {
+        n.contains("v4") && !n.contains("v5") && (normalize_v4_model(v4_model) == "mf") == mf
     } else {
-        (n.contains("v3") || n.contains("500m")) && !n.contains("v4") && !mf
+        (n.contains("v3") || n.contains("500m")) && !n.contains("v4") && !n.contains("v5") && !mf
     }
 }
 
 fn hf_dir_preference(dir_name: &str, version: &str) -> u8 {
     let n = dir_name.to_ascii_lowercase();
-    if version.eq_ignore_ascii_case("v4") {
+    if version.eq_ignore_ascii_case("v5") {
+        if n.contains("v5-small") && !is_mf_checkpoint_name(&n) {
+            0
+        } else {
+            1
+        }
+    } else if version.eq_ignore_ascii_case("v4") {
         if n.contains("v4.1") && !is_mf_checkpoint_name(&n) {
             0
         } else {
@@ -688,6 +700,16 @@ fn default_paths_v4() -> VersionPathSettings {
     default_paths_for("IrodoriTTS-v4", "v4")
 }
 
+fn default_paths_v5() -> VersionPathSettings {
+    // Prefer a sibling of the usual AITools v4 install when present.
+    let sibling = PathBuf::from(r"C:\AITools\IrodoriTTS-v5");
+    if sibling.is_dir() {
+        return infer_paths_from_root(&sibling.display().to_string(), "v5", "rf")
+            .into_version_paths();
+    }
+    default_paths_for("IrodoriTTS-v5", "v5")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InferredPaths {
@@ -729,7 +751,11 @@ fn conventional_python(root: &Path) -> PathBuf {
 }
 
 fn known_checkpoint(root: &Path, version: &str, v4_model: &str) -> PathBuf {
-    if version.eq_ignore_ascii_case("v4") && normalize_v4_model(v4_model) == "mf" {
+    if version.eq_ignore_ascii_case("v5") {
+        root.join("checkpoints")
+            .join("Aratako_Irodori-TTS-v5-Small")
+            .join("model.safetensors")
+    } else if version.eq_ignore_ascii_case("v4") && normalize_v4_model(v4_model) == "mf" {
         root.join("checkpoints")
             .join("Aratako_Irodori-TTS-v4.1-Small-MF")
             .join("model.safetensors")
@@ -850,6 +876,7 @@ impl Default for AppSettings {
             checkpoint_v4_mf: String::new(),
             paths_v3: default_paths_v3(),
             paths_v4: default_paths_v4(),
+            paths_v5: default_paths_v5(),
             model_precision: "fp32".into(),
             codec_precision: "fp32".into(),
             model_device: "cuda".into(),
@@ -893,8 +920,14 @@ impl AppSettings {
         self.irodori_version.eq_ignore_ascii_case("v4")
     }
 
+    pub fn is_v5(&self) -> bool {
+        self.irodori_version.eq_ignore_ascii_case("v5")
+    }
+
     pub fn active_paths(&self) -> &VersionPathSettings {
-        if self.is_v4() {
+        if self.is_v5() {
+            &self.paths_v5
+        } else if self.is_v4() {
             &self.paths_v4
         } else {
             &self.paths_v3
@@ -927,7 +960,9 @@ impl AppSettings {
 
     /// Speaker-inversion YAML relative to irodori root.
     pub fn train_config_rel(&self) -> &'static str {
-        if self.is_v4() {
+        if self.is_v5() {
+            "configs/train_v5_small_speaker_inversion.yaml"
+        } else if self.is_v4() {
             "configs/train_v4_small_speaker_inversion.yaml"
         } else {
             "configs/train_500m_v3_speaker_inversion.yaml"

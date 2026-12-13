@@ -29,8 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use train::{
-    cancel_train_job, clear_resume_info, get_resume_info, run_alkana_suggest, run_blend,
-    run_blend_to, start_train_job, TrainResumeInfo, TrainState,
+    cancel_train_job, clear_resume_info, get_resume_info_or_discover, run_alkana_suggest,
+    inspect_train_reuse_job, patch_train_job_source_paths, run_blend, run_blend_to,
+    start_train_job, TrainReuseJobInfo, TrainResumeInfo, TrainState,
 };
 use worker::OptWorkerSimple;
 
@@ -201,6 +202,7 @@ fn start_training(
     job_dir: Option<String>,
     review_mode: Option<String>,
     slice_method: Option<String>,
+    reuse_from_job: Option<String>,
 ) -> Result<(), String> {
     let settings = state.settings.lock().clone();
     start_train_job(
@@ -215,8 +217,26 @@ fn start_training(
         job_dir,
         review_mode,
         slice_method,
+        reuse_from_job,
         state.train.clone(),
     )
+}
+
+#[tauri::command]
+fn inspect_train_reuse_job_cmd(
+    job_dir: String,
+    sliced_override: Option<String>,
+) -> Result<TrainReuseJobInfo, String> {
+    inspect_train_reuse_job(&job_dir, sliced_override.as_deref())
+}
+
+#[tauri::command]
+fn patch_train_job_source_paths_cmd(
+    job_dir: String,
+    sliced_dir: String,
+    speaker_name: Option<String>,
+) -> Result<(), String> {
+    patch_train_job_source_paths(&job_dir, &sliced_dir, speaker_name.as_deref())
 }
 
 #[tauri::command]
@@ -253,12 +273,14 @@ fn load_slice_autofix_log_cmd(job_dir: String) -> Result<serde_json::Value, Stri
 }
 
 #[tauri::command]
-fn run_slice_autofix_cmd(
-    state: tauri::State<'_, AppState>,
+async fn run_slice_autofix_cmd(
+    app: AppHandle,
     job_dir: String,
 ) -> Result<serde_json::Value, String> {
-    let settings = state.settings.lock().clone();
-    train::run_slice_autofix(&job_dir, &settings)
+    let settings = with_state_blocking(app, |state| Ok(state.settings.lock().clone())).await?;
+    tauri::async_runtime::spawn_blocking(move || train::run_slice_autofix(&job_dir, &settings))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -335,7 +357,9 @@ fn is_training(state: tauri::State<'_, AppState>) -> bool {
 
 #[tauri::command]
 fn get_train_resume(state: tauri::State<'_, AppState>) -> Option<TrainResumeInfo> {
-    get_resume_info(&state.train).filter(|r| !r.job_dir.trim().is_empty())
+    let root = state.settings.lock().irodori_root().to_string();
+    get_resume_info_or_discover(&state.train, &root)
+        .filter(|r| !r.job_dir.trim().is_empty())
 }
 
 #[tauri::command]
@@ -601,6 +625,10 @@ struct SynthesizeArgs {
     #[serde(default)]
     caption: Option<String>,
     #[serde(default)]
+    voice_caption: Option<String>,
+    #[serde(default)]
+    style_caption: Option<String>,
+    #[serde(default)]
     no_ref: Option<bool>,
     output_wav: String,
     /// One path per candidate. When set, length should match num_candidates.
@@ -618,6 +646,12 @@ struct SynthesizeArgs {
     #[serde(default)]
     cfg_scale_caption: Option<f64>,
     cfg_scale_speaker: f64,
+    #[serde(default)]
+    cfg_scale_voice: Option<f64>,
+    #[serde(default)]
+    cfg_scale_style: Option<f64>,
+    #[serde(default)]
+    cfg_scale_tag: Option<f64>,
 }
 
 #[tauri::command]
@@ -633,6 +667,8 @@ async fn synthesize_line(app: AppHandle, args: SynthesizeArgs) -> Result<Value, 
                 ref_wav: args.ref_wav,
                 ref_wavs: args.ref_wavs,
                 caption: args.caption,
+                voice_caption: args.voice_caption,
+                style_caption: args.style_caption,
                 no_ref: args.no_ref,
                 output_wav: args.output_wav,
                 output_wavs: args.output_wavs,
@@ -647,6 +683,9 @@ async fn synthesize_line(app: AppHandle, args: SynthesizeArgs) -> Result<Value, 
                 cfg_scale_text: args.cfg_scale_text,
                 cfg_scale_caption: args.cfg_scale_caption,
                 cfg_scale_speaker: args.cfg_scale_speaker,
+                cfg_scale_voice: args.cfg_scale_voice,
+                cfg_scale_style: args.cfg_scale_style,
+                cfg_scale_tag: args.cfg_scale_tag,
             },
         )
     })
@@ -682,7 +721,9 @@ fn load_project_cmd(
 }
 
 #[tauri::command]
-fn list_projects_cmd(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+fn list_projects_cmd(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<project::ProjectListEntry>, String> {
     let settings = state.settings.lock().clone();
     project::list_projects(&settings.projects_root)
 }
@@ -1784,6 +1825,8 @@ pub fn run() {
             delete_speaker_cmd,
             rename_speaker_cmd,
             start_training,
+            inspect_train_reuse_job_cmd,
+            patch_train_job_source_paths_cmd,
             cancel_training,
             is_training,
             get_train_resume,

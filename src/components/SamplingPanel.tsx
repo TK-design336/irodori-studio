@@ -1,5 +1,12 @@
 import type { SamplingParams } from "../types";
-import { defaultSampling, clampCandidateCount } from "../types";
+import {
+  defaultSampling,
+  clampCandidateCount,
+  isRfLowSteps,
+  samplingCfgScaleStyle,
+  samplingCfgScaleTag,
+  samplingCfgScaleVoice,
+} from "../types";
 import { BoundedSelect } from "./BoundedSelect";
 
 type Props = {
@@ -11,6 +18,8 @@ type Props = {
   onApplySameSpeaker?: () => void;
   /** v4.1 MF: text/speaker strength, Sway, and schedule do not change the result. */
   fixedStrength?: boolean;
+  /** v5: show voice / style / tag CFG instead of only text/speaker. */
+  v5Scales?: boolean;
 };
 
 function SliderField({
@@ -69,6 +78,9 @@ function SliderField({
               Sway係数: d.swayCoeff,
               テキスト強度: d.cfgScaleText,
               話者強度: d.cfgScaleSpeaker,
+              声色強度: samplingCfgScaleVoice(d),
+              演技強度: samplingCfgScaleStyle(d),
+              タグ強度: samplingCfgScaleTag(d),
             };
             if (label in map) onChange(map[label]);
           }}
@@ -88,8 +100,11 @@ export function SamplingPanel({
   onApplyAll,
   onApplySameSpeaker,
   fixedStrength = false,
+  v5Scales = false,
 }: Props) {
   const swayDisabled = fixedStrength || value.tScheduleMode !== "sway";
+  const lowStepsWarn = isRfLowSteps(value.numSteps, fixedStrength);
+  const rfDefaultSteps = defaultSampling(false).numSteps;
 
   return (
     <section
@@ -97,7 +112,19 @@ export function SamplingPanel({
     >
       <header className="panel-header" onClick={onToggle}>
         <h3>Sampling</h3>
-        {onToggle && <span className="chevron">{collapsed ? "▸" : "▾"}</span>}
+        <span className="panel-header-end">
+          {lowStepsWarn ? (
+            <span
+              className="sampling-low-steps-badge"
+              title="ステップ数が少なめです"
+            >
+              !
+            </span>
+          ) : null}
+          {onToggle ? (
+            <span className="chevron">{collapsed ? "▸" : "▾"}</span>
+          ) : null}
+        </span>
       </header>
       {!collapsed && (
         <div className="panel-body">
@@ -114,6 +141,21 @@ export function SamplingPanel({
               meanflow={fixedStrength}
               onChange={(numSteps) => onChange({ ...value, numSteps })}
             />
+            {lowStepsWarn ? (
+              <p className="hint warn-text sampling-low-steps-hint">
+                ステップ数が少ないと、声が不自然になりやすいです（目安:{" "}
+                {rfDefaultSteps}）。
+                <button
+                  type="button"
+                  className="hint-action"
+                  onClick={() =>
+                    onChange({ ...value, numSteps: rfDefaultSteps })
+                  }
+                >
+                  {rfDefaultSteps} にする
+                </button>
+              </p>
+            ) : null}
             <SliderField
               label="生成数"
               min={1}
@@ -252,6 +294,46 @@ export function SamplingPanel({
                 onChange({ ...value, cfgScaleSpeaker })
               }
             />
+            {v5Scales ? (
+              <>
+                <SliderField
+                  label="声色強度"
+                  min={0}
+                  max={10}
+                  step={0.1}
+                  value={samplingCfgScaleVoice(value)}
+                  disabled={fixedStrength}
+                  meanflow={fixedStrength}
+                  onChange={(cfgScaleVoice) =>
+                    onChange({ ...value, cfgScaleVoice })
+                  }
+                />
+                <SliderField
+                  label="演技強度"
+                  min={0}
+                  max={10}
+                  step={0.1}
+                  value={samplingCfgScaleStyle(value)}
+                  disabled={fixedStrength}
+                  meanflow={fixedStrength}
+                  onChange={(cfgScaleStyle) =>
+                    onChange({ ...value, cfgScaleStyle })
+                  }
+                />
+                <SliderField
+                  label="タグ強度"
+                  min={0}
+                  max={10}
+                  step={0.1}
+                  value={samplingCfgScaleTag(value)}
+                  disabled={fixedStrength}
+                  meanflow={fixedStrength}
+                  onChange={(cfgScaleTag) =>
+                    onChange({ ...value, cfgScaleTag })
+                  }
+                />
+              </>
+            ) : null}
           </div>
 
           <div className="apply-actions">

@@ -124,7 +124,18 @@ function cmpOptionalOrder(
   return ((order[a] ?? 99) - (order[b] ?? 99)) * dir;
 }
 
-export type SpeakerOptionMetaTone = "realName" | "gender" | "age";
+export type SpeakerOptionMetaTone =
+  | "realName"
+  | "genderFemale"
+  | "genderMale"
+  | "genderOther"
+  | "age";
+
+function genderMetaTone(gender: string): SpeakerOptionMetaTone {
+  if (gender === "female") return "genderFemale";
+  if (gender === "male") return "genderMale";
+  return "genderOther";
+}
 
 export function speakerSortMeta(
   sp: SpeakerInfo,
@@ -138,7 +149,7 @@ export function speakerSortMeta(
   if (sortKey === "gender") {
     const g = (sp.gender ?? "").trim();
     if (!g) return null;
-    return { text: GENDER_LABEL[g] ?? g, tone: "gender" };
+    return { text: GENDER_LABEL[g] ?? g, tone: genderMetaTone(g) };
   }
   if (sortKey === "age") {
     const a = (sp.ageRange ?? "").trim();

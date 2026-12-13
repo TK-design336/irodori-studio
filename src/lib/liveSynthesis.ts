@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, SamplingParams, SpeakerInfo } from "../types";
-import { DEFAULT_CFG_SCALE_CAPTION, isIrodoriV4 } from "../types";
+import {
+  DEFAULT_CFG_SCALE_CAPTION,
+  isIrodoriV4,
+  isIrodoriV5,
+  samplingCfgScaleStyle,
+  samplingCfgScaleTag,
+  samplingCfgScaleVoice,
+} from "../types";
 import { prepareLineSynthText } from "./synthText";
 import { PRESET_PUNCTUATION, splitText } from "./splitText";
 
@@ -53,6 +60,34 @@ function buildSynthArgs(
     cfgScaleText: sampling.cfgScaleText,
     cfgScaleSpeaker: sampling.cfgScaleSpeaker,
   };
+
+  if (isIrodoriV5(settings)) {
+    synthArgs.cfgScaleVoice = samplingCfgScaleVoice(sampling);
+    synthArgs.cfgScaleStyle = samplingCfgScaleStyle(sampling);
+    synthArgs.cfgScaleTag = samplingCfgScaleTag(sampling);
+    if (sp.kind === "caption") {
+      if (!sp.caption?.trim()) {
+        throw new Error("声色が未設定の話者です");
+      }
+      synthArgs.voiceCaption = sp.caption;
+    } else if (sp.kind === "ref") {
+      const wavs = sp.refWavs?.filter(Boolean);
+      if (wavs && wavs.length > 0) {
+        synthArgs.refWavs = wavs;
+        synthArgs.refWav = wavs[0];
+      } else if (sp.refWav) {
+        synthArgs.refWav = sp.refWav;
+      } else {
+        throw new Error("参照音源が未設定の話者です");
+      }
+    } else {
+      synthArgs.refEmbed = sp.embedPath;
+    }
+    if (caption.trim()) {
+      synthArgs.styleCaption = caption.trim();
+    }
+    return synthArgs;
+  }
 
   if (sp.kind === "ref") {
     const wavs = sp.refWavs?.filter(Boolean);

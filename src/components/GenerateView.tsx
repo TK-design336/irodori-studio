@@ -1,4 +1,5 @@
 import {
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -16,20 +17,34 @@ import type {
   AppSettings,
   ExportAudioFormat,
   Project,
+  ProjectListEntry,
   ProjectLine,
   SamplingParams,
   SpeakerInfo,
 } from "../types";
 import {
+  loadLastProjectSession,
+  loadProjectListSort,
+  saveLastProjectSession,
+  saveProjectListSort,
+  type ProjectListSort,
+  type ProjectSessionSnapshot,
+} from "../lib/projectSession";
+import {
+  adaptSamplingStepsForModelSwitch,
   defaultSampling,
   newLineId,
   speakerConditionKey,
   speakerOptionLabel,
   activePaths,
   isIrodoriV4,
+  isIrodoriV5,
   isMeanflowSettings,
   lineCfgScaleCaption,
   DEFAULT_CFG_SCALE_CAPTION,
+  samplingCfgScaleStyle,
+  samplingCfgScaleTag,
+  samplingCfgScaleVoice,
   asrCerWarnThreshold,
   generateCompactLinesOf,
   samplingEqualIgnoringSeed,
@@ -72,6 +87,13 @@ import { AnnotationOverlay } from "./AnnotationOverlay";
 import { BoundedSelect } from "./BoundedSelect";
 import { SpeakerSelect } from "./SpeakerSelect";
 import { EmojiPalette } from "./EmojiPalette";
+import { TagPalette } from "./TagPalette";
+import { V5ConditionPanel } from "./V5ConditionPanel";
+import {
+  insertFreeformTag,
+  wrapWithScopedTag,
+  type V5ScopedTagName,
+} from "../lib/v5Tags";
 import { BatchMoreMenu } from "./BatchMoreMenu";
 import { lineExportFileName } from "../lib/exportFileName";
 import {
@@ -86,7 +108,14 @@ import {
 } from "../lib/exportAudio";
 import { reconcileProjectSpeakers } from "../lib/speakerResolve";
 import { SpeakerApplyMenu } from "./SpeakerApplyMenu";
-import { IconMic, IconSave, IconTrash, IconTrimEnd, IconTrimStart } from "./icons";
+import {
+  IconMic,
+  IconSave,
+  IconTrash,
+  IconTrimEnd,
+  IconTrimStart,
+  IconVolume,
+} from "./icons";
 import { startLineDictation, stopLineDictation } from "../lib/lineDictation";
 import { LineAudioPlayer, type PlaybackSnapshot } from "../lib/audioPlayer";
 import type { ImportedLine } from "../lib/scriptImport";
@@ -178,11 +207,33 @@ function effectiveCfgScaleCaption(
     : DEFAULT_CFG_SCALE_CAPTION;
 }
 
+function effectiveVoiceCaption(
+  line: ProjectLine,
+  speakers: SpeakerInfo[],
+): string {
+  const override = (line.voiceCaption ?? "").trim();
+  if (override) return override;
+  const sp = speakerOf(speakers, line.speakerEmbedPath);
+  if (sp?.kind === "caption") return (sp.caption ?? "").trim();
+  return "";
+}
+
+function effectiveStyleCaption(line: ProjectLine): string {
+  return (line.styleCaption ?? "").trim();
+}
+
+function isSpeakerEmbedFile(path: string): boolean {
+  const p = path.trim().toLowerCase();
+  return p.endsWith(".speaker.safetensors") || p.endsWith(".safetensors");
+}
+
 type VariantGenerationSnap = {
   generatedText: string;
   generatedSpeakerEmbedPath: string;
   generatedCaption: string;
   generatedCfgScaleCaption: number;
+  generatedVoiceCaption?: string;
+  generatedStyleCaption?: string;
   generatedSampling: SamplingParams;
 };
 
@@ -192,14 +243,134 @@ function generationSnap(
   caption: string,
   cfgScaleCaption: number,
   sampling: SamplingParams,
+  v5?: { voiceCaption?: string; styleCaption?: string },
 ): VariantGenerationSnap {
   return {
     generatedText: text,
     generatedSpeakerEmbedPath: speakerKey,
     generatedCaption: caption,
     generatedCfgScaleCaption: cfgScaleCaption,
+    generatedVoiceCaption: v5?.voiceCaption ?? "",
+    generatedStyleCaption: v5?.styleCaption ?? "",
     generatedSampling: generatedSamplingSnapshot(sampling),
   };
+}
+
+function fillSpeakerRefs(
+  synthArgs: Record<string, unknown>,
+  sp: SpeakerInfo | undefined,
+  embedPath: string,
+): string | null {
+  if (sp?.kind === "ref") {
+    const wavs = sp.refWavs?.filter(Boolean);
+    if (wavs && wavs.length > 0) {
+      synthArgs.refWavs = wavs;
+      synthArgs.refWav = wavs[0];
+      return null;
+    }
+    if (sp.refWav) {
+      synthArgs.refWav = sp.refWav;
+      return null;
+    }
+    return "参照音源が未設定の話者です";
+  }
+  if (sp?.kind === "caption") {
+    return null;
+  }
+  synthArgs.refEmbed = embedPath;
+  return null;
+}
+
+function buildGenerateSynthArgs(opts: {
+  synthText: string;
+  outPath: string;
+  outputWavs?: string[];
+  numCandidates: number;
+  sampling: SamplingParams;
+  settings: AppSettings;
+  sp: SpeakerInfo | undefined;
+  embedPath: string;
+  captionUsed: string;
+  cfgCaptionUsed: number;
+  voiceCaptionUsed: string;
+  styleCaptionUsed: string;
+  seed: number | null;
+}): { args: Record<string, unknown> } | { error: string } {
+  const s = opts.sampling;
+  const synthArgs: Record<string, unknown> = {
+    text: opts.synthText,
+    outputWav: opts.outPath,
+    numSteps: s.numSteps,
+    numCandidates: opts.numCandidates,
+    seed: opts.seed,
+    seconds: s.seconds,
+    durationScale: s.durationScale,
+    tScheduleMode: s.tScheduleMode,
+    swayCoeff: s.swayCoeff,
+    cfgGuidanceMode: s.cfgGuidanceMode,
+    cfgScaleText: s.cfgScaleText,
+    cfgScaleSpeaker: s.cfgScaleSpeaker,
+  };
+  if (opts.outputWavs) synthArgs.outputWavs = opts.outputWavs;
+
+  if (isIrodoriV5(opts.settings)) {
+    synthArgs.cfgScaleVoice = samplingCfgScaleVoice(s);
+    synthArgs.cfgScaleStyle = samplingCfgScaleStyle(s);
+    synthArgs.cfgScaleTag = samplingCfgScaleTag(s);
+    const voice = opts.voiceCaptionUsed.trim();
+    const kind = opts.sp?.kind;
+    const wantsVoice =
+      kind === "caption" || (!kind && voice) || (!opts.embedPath.trim() && voice);
+    if (wantsVoice) {
+      if (!voice) {
+        return {
+          error:
+            "声色を入力するか、話者画面で声色話者を追加してください",
+        };
+      }
+      synthArgs.voiceCaption = voice;
+    } else if (kind === "ref") {
+      const err = fillSpeakerRefs(synthArgs, opts.sp, opts.embedPath);
+      if (err) return { error: err };
+    } else if (opts.embedPath.trim() && isSpeakerEmbedFile(opts.embedPath)) {
+      synthArgs.refEmbed = opts.embedPath.trim();
+    } else if (opts.embedPath.trim() && !opts.sp) {
+      return {
+        error:
+          "v5 用の話者が見つかりません。話者画面で参照音源または声色を追加し直してください",
+      };
+    } else {
+      return {
+        error:
+          "話者を選ぶか、声色を入力してください（v5 の話者一覧は版ごとに別です）",
+      };
+    }
+    if (opts.styleCaptionUsed.trim()) {
+      synthArgs.styleCaption = opts.styleCaptionUsed.trim();
+    }
+    return { args: synthArgs };
+  }
+
+  if (opts.sp?.kind === "caption") {
+    if (!opts.sp.caption?.trim()) {
+      return { error: "キャプションが未設定の話者です" };
+    }
+    synthArgs.caption = opts.sp.caption;
+    synthArgs.noRef = true;
+    synthArgs.cfgScaleCaption = opts.cfgCaptionUsed;
+  } else {
+    const err = fillSpeakerRefs(synthArgs, opts.sp, opts.embedPath);
+    if (err) return { error: err };
+  }
+  if (
+    isIrodoriV4(opts.settings) &&
+    opts.sp?.kind !== "caption" &&
+    opts.captionUsed.trim()
+  ) {
+    synthArgs.caption = opts.captionUsed.trim();
+    synthArgs.cfgScaleCaption = opts.cfgCaptionUsed;
+  }
+  return { args: synthArgs };
 }
 
 function stampVariantGeneration(
@@ -294,8 +465,11 @@ function speakerConditionDisplay(
     ? speakerOptionLabel(sp)
     : displayPathTail(parsed.embedPath);
   if (parsed.kind === "ref") {
-    const wav = displayPathTail(parsed.extra);
-    return wav !== "（なし）" ? `${name} / ${wav}` : name;
+    const wavs = parsed.extra
+      .split("\n")
+      .map((w) => displayPathTail(w))
+      .filter((w) => w && w !== "（なし）");
+    return wavs.length > 0 ? `${name} / ${wavs.join(", ")}` : name;
   }
   if (parsed.kind === "caption" && parsed.extra) {
     return `${name} / ${truncateDiffText(parsed.extra, 32)}`;
@@ -339,6 +513,21 @@ function samplingDirtyDiffs(
     formatDiffNum(generated.cfgScaleSpeaker),
     formatDiffNum(current.cfgScaleSpeaker),
   );
+  add(
+    "声色強度",
+    formatDiffNum(samplingCfgScaleVoice(generated)),
+    formatDiffNum(samplingCfgScaleVoice(current)),
+  );
+  add(
+    "演技強度",
+    formatDiffNum(samplingCfgScaleStyle(generated)),
+    formatDiffNum(samplingCfgScaleStyle(current)),
+  );
+  add(
+    "タグ強度",
+    formatDiffNum(samplingCfgScaleTag(generated)),
+    formatDiffNum(samplingCfgScaleTag(current)),
+  );
   return diffs;
 }
 
@@ -376,8 +565,14 @@ function variantDirtyDiffs(
       if (genP.kind === "ref" || curP.kind === "ref") {
         diffs.push({
           label: "参照音源",
-          from: displayPathTail(genP.extra),
-          to: displayPathTail(curP.extra),
+          from: genP.extra
+            .split("\n")
+            .map((w) => displayPathTail(w))
+            .join(", "),
+          to: curP.extra
+            .split("\n")
+            .map((w) => displayPathTail(w))
+            .join(", "),
         });
       } else if (genP.kind === "caption" || curP.kind === "caption") {
         diffs.push({
@@ -422,6 +617,26 @@ function variantDirtyDiffs(
         to: formatDiffNum(curCfg),
       });
     }
+  }
+  const curVoice = effectiveVoiceCaption(line, speakers);
+  const genVoice =
+    variant.generatedVoiceCaption ?? line.generatedVoiceCaption ?? "";
+  if (genVoice !== curVoice) {
+    diffs.push({
+      label: "声色",
+      from: truncateDiffText(genVoice),
+      to: truncateDiffText(curVoice),
+    });
+  }
+  const curStyle = effectiveStyleCaption(line);
+  const genStyle =
+    variant.generatedStyleCaption ?? line.generatedStyleCaption ?? "";
+  if (genStyle !== curStyle) {
+    diffs.push({
+      label: "演技",
+      from: truncateDiffText(genStyle),
+      to: truncateDiffText(curStyle),
+    });
   }
   const genSampling = variant.generatedSampling ?? line.generatedSampling;
   if (
@@ -503,6 +718,16 @@ function allHeldAudioDirty(
     );
   }
   return variants.every((v) => isVariantDirty(line, v, speakers));
+}
+
+/** Batch generate: nothing held yet, or every held take is stale. */
+function lineNeedsFreshAudio(
+  line: ProjectLine,
+  speakers: SpeakerInfo[],
+): boolean {
+  const variants = normalizeLineVariants(line);
+  if (variants.length === 0 && !line.wavPath) return true;
+  return allHeldAudioDirty(line, speakers);
 }
 
 /** Persist a novel reading to the reading dict only if it is not already a candidate. */
@@ -623,10 +848,14 @@ function lineContentKey(
   caption = "",
   cfgScaleCaption = DEFAULT_CFG_SCALE_CAPTION,
   sampling: SamplingParams | null | undefined = null,
+  v5?: { voiceCaption?: string; styleCaption?: string } | null,
 ) {
   const samp = samplingForContentKey(sampling);
   const sampStr = samp ? JSON.stringify(samp) : "";
-  return `${speakerKey}\0${text}\0${caption}\0${cfgScaleCaption}\0${sampStr}`;
+  const v5Str = v5
+    ? `${v5.voiceCaption ?? ""}\0${v5.styleCaption ?? ""}`
+    : "";
+  return `${speakerKey}\0${text}\0${caption}\0${cfgScaleCaption}\0${sampStr}\0${v5Str}`;
 }
 
 function joinPath(dir: string, name: string) {
@@ -882,14 +1111,15 @@ function AutoTextarea({
   autoReplaceEntries,
 }: {
   value: string;
-  onChange: (v: string) => void;
+  /** `debounce` = typing timer (disk/ref only); `commit` = blur/IME/structure (UI sync). */
+  onChange: (v: string, reason?: "debounce" | "commit") => void;
   onDraftChange: (v: string) => void;
   onFocusLine: () => void;
   onSplit: (before: string, after: string) => void;
   onMergePrev: (text: string) => void;
   canMergePrev: boolean;
   focusRequest: LineFocusRequest | null;
-  insertRequest: { nonce: number; emoji: string } | null;
+  insertRequest: { nonce: number; text: string; caretOffset?: number } | null;
   onInsertConsumed?: (nonce: number) => void;
   pendingAnnotations?: DetectedAnnotation[];
   appliedReadings?: AppliedReading[];
@@ -981,14 +1211,15 @@ function AutoTextarea({
       window.clearTimeout(debounceRef.current);
       debounceRef.current = null;
     }
-    onChangeRef.current(next);
+    onChangeRef.current(next, "commit");
   }, []);
 
   const scheduleFlush = useCallback((next: string) => {
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     debounceRef.current = window.setTimeout(() => {
       debounceRef.current = null;
-      onChangeRef.current(next);
+      // Debounced mid-typing persist must not re-render the whole line list.
+      onChangeRef.current(next, "debounce");
     }, 350);
   }, []);
 
@@ -1127,16 +1358,38 @@ function AutoTextarea({
     }
   }, [dictationPhase, rememberCaret, stopDictation]);
 
+  const resizeRafRef = useRef<number | null>(null);
+  const resizeDraftLenRef = useRef(0);
+  const resizeMetricsRef = useRef<{
+    lineHeight: number;
+    pad: number;
+    borderY: number;
+  } | null>(null);
+
   const resize = useCallback(() => {
     const el = ref.current;
     if (!el) return;
-    const cs = getComputedStyle(el);
-    const lineHeight = parseFloat(cs.lineHeight) || 20;
-    const pad =
-      (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-    const borderY =
-      (parseFloat(cs.borderTopWidth) || 0) +
-      (parseFloat(cs.borderBottomWidth) || 0);
+    const len = draftRef.current.length;
+    const grewOrSame = len >= resizeDraftLenRef.current;
+    resizeDraftLenRef.current = len;
+    // Same visual line while typing: content still fits — skip height=1px reflow.
+    if (grewOrSame && el.scrollHeight <= el.clientHeight + 1) return;
+
+    let metrics = resizeMetricsRef.current;
+    if (!metrics) {
+      const cs = getComputedStyle(el);
+      metrics = {
+        lineHeight: parseFloat(cs.lineHeight) || 20,
+        pad:
+          (parseFloat(cs.paddingTop) || 0) +
+          (parseFloat(cs.paddingBottom) || 0),
+        borderY:
+          (parseFloat(cs.borderTopWidth) || 0) +
+          (parseFloat(cs.borderBottomWidth) || 0),
+      };
+      resizeMetricsRef.current = metrics;
+    }
+    const { lineHeight, pad, borderY } = metrics;
     const maxRows = focused ? 12 : 4;
     // border-box: height includes padding + border
     const maxHeight = maxRows * lineHeight + pad + borderY;
@@ -1151,10 +1404,35 @@ function AutoTextarea({
     el.style.height = `${Math.min(needed, maxHeight)}px`;
   }, [focused]);
 
-  useEffect(() => {
+  const scheduleResize = useCallback(() => {
     // Resizing mid-composition can detach the IME candidate window on WebView2
-    if (!composingRef.current) resize();
-  }, [draft, focused, resize]);
+    if (composingRef.current) return;
+    if (resizeRafRef.current != null) return;
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      if (!composingRef.current) resize();
+    });
+  }, [resize]);
+
+  useEffect(() => {
+    // Focused row count changes max height; invalidate cached metrics.
+    resizeMetricsRef.current = null;
+    resizeDraftLenRef.current = -1; // force remasure
+    scheduleResize();
+  }, [focused, scheduleResize]);
+
+  useEffect(() => {
+    scheduleResize();
+  }, [draft, scheduleResize]);
+
+  useEffect(() => {
+    return () => {
+      if (resizeRafRef.current != null) {
+        cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const wrap = ref.current?.parentElement;
@@ -1165,6 +1443,7 @@ function AutoTextarea({
       const width = entries[0]?.contentRect.width ?? wrap.clientWidth;
       if (width === lastWidth) return;
       lastWidth = width;
+      resizeMetricsRef.current = null;
       if (!composingRef.current) resize();
     });
     ro.observe(wrap);
@@ -1201,7 +1480,7 @@ function AutoTextarea({
     if (lastInsertNonceRef.current === insertRequest.nonce) return;
     lastInsertNonceRef.current = insertRequest.nonce;
     const consumedNonce = insertRequest.nonce;
-    const emoji = insertRequest.emoji;
+    const insertText = insertRequest.text;
 
     const el = ref.current;
     if (!el) {
@@ -1221,8 +1500,10 @@ function AutoTextarea({
       : caretRef.current.touched
         ? Math.max(start, Math.min(caretRef.current.end, text.length))
         : text.length;
-    let next = text.slice(0, start) + emoji + text.slice(end);
-    let caret = start + emoji.length;
+    let next = text.slice(0, start) + insertText + text.slice(end);
+    let caret =
+      start + insertText.length + (insertRequest.caretOffset ?? 0);
+    caret = Math.max(start, Math.min(caret, start + insertText.length));
     const auto = applyAutoIfNeeded(next, caret);
     next = auto.text;
     caret = auto.caret;
@@ -1286,7 +1567,9 @@ function AutoTextarea({
       canMergePrev &&
       elCaretAtStart(e.currentTarget)
     ) {
+      // Holding Backspace: stop at line start. Merge only on a fresh keydown.
       e.preventDefault();
+      if (e.repeat) return;
       if (debounceRef.current) {
         window.clearTimeout(debounceRef.current);
         debounceRef.current = null;
@@ -1489,6 +1772,26 @@ function isLineTextTarget(target: EventTarget | null): boolean {
   return target instanceof Element && !!target.closest(".line-text-wrap");
 }
 
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const field = target.closest("textarea, input, select, [contenteditable='true']");
+  if (!field) return false;
+  if (field instanceof HTMLInputElement) {
+    const type = field.type;
+    return (
+      type !== "button" &&
+      type !== "checkbox" &&
+      type !== "radio" &&
+      type !== "range" &&
+      type !== "file" &&
+      type !== "submit" &&
+      type !== "reset"
+    );
+  }
+  return true;
+}
+
 function isInteractiveLineTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return !!target.closest(
@@ -1583,7 +1886,9 @@ type ProjectGatePanelsProps = {
   newName: string;
   onNewName: (name: string) => void;
   onCreate: () => void;
-  existingNames: string[];
+  existingProjects: ProjectListEntry[];
+  listSort: ProjectListSort;
+  onListSort: (sort: ProjectListSort) => void;
   selectedName: string | null;
   onSelectName: (name: string) => void;
   onLoad: () => void;
@@ -1591,13 +1896,30 @@ type ProjectGatePanelsProps = {
   status: string;
   disabled?: boolean;
   openNames?: string[];
+  lastSession: ProjectSessionSnapshot | null;
+  onReopenLastSession: () => void;
 };
+
+function sortedProjectEntries(
+  entries: ProjectListEntry[],
+  sort: ProjectListSort,
+): ProjectListEntry[] {
+  if (sort === "updated") {
+    return [...entries].sort((a, b) => {
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      return a.name.localeCompare(b.name, "ja");
+    });
+  }
+  return [...entries].sort((a, b) => a.name.localeCompare(b.name, "ja"));
+}
 
 function ProjectGatePanels({
   newName,
   onNewName,
   onCreate,
-  existingNames,
+  existingProjects,
+  listSort,
+  onListSort,
   selectedName,
   onSelectName,
   onLoad,
@@ -1605,7 +1927,14 @@ function ProjectGatePanels({
   status,
   disabled = false,
   openNames = [],
+  lastSession,
+  onReopenLastSession,
 }: ProjectGatePanelsProps) {
+  const sorted = sortedProjectEntries(existingProjects, listSort);
+  const sessionNames = lastSession?.names ?? [];
+  const showSessionPanel = openNames.length === 0;
+  const canReopenSession = showSessionPanel && sessionNames.length > 0;
+
   return (
     <div className="project-start-row">
       <section className="panel">
@@ -1635,17 +1964,41 @@ function ProjectGatePanels({
       </section>
 
       <section className="panel">
-        <header className="panel-header">
+        <header className="panel-header project-pick-header">
           <h3>プロジェクト読み込み</h3>
+          {existingProjects.length > 0 && (
+            <div className="project-pick-sort" role="group" aria-label="並び順">
+              <span className="hint">並び:</span>
+              <button
+                type="button"
+                className={listSort === "name" ? "sort-btn active" : "sort-btn"}
+                disabled={disabled}
+                onClick={() => onListSort("name")}
+              >
+                読み順
+              </button>
+              <button
+                type="button"
+                className={
+                  listSort === "updated" ? "sort-btn active" : "sort-btn"
+                }
+                disabled={disabled}
+                onClick={() => onListSort("updated")}
+              >
+                更新が新しい順
+              </button>
+            </div>
+          )}
         </header>
         <div className="panel-body form-stack">
-          {existingNames.length === 0 ? (
+          {sorted.length === 0 ? (
             <p className="project-pick-empty">
               保存されたプロジェクトはありません
             </p>
           ) : (
             <ul className="project-pick-list" role="listbox" aria-label="既存プロジェクト">
-              {existingNames.map((name) => {
+              {sorted.map((entry) => {
+                const name = entry.name;
                 const isOpen = openNames.includes(name);
                 const selected = selectedName === name;
                 return (
@@ -1696,6 +2049,43 @@ function ProjectGatePanels({
           </button>
         </div>
       </section>
+
+      {showSessionPanel && (
+        <section className="panel project-session-panel">
+          <header className="panel-header">
+            <h3>前回開いていたタブ</h3>
+          </header>
+          <div className="panel-body project-session-body">
+            {canReopenSession ? (
+              <>
+                <p className="project-session-summary">
+                  {sessionNames.length === 1
+                    ? "前回のタブを開き直します。"
+                    : `前回の ${sessionNames.length} 個のタブをまとめて開き直します。`}
+                </p>
+                <p
+                  className="project-session-names"
+                  title={sessionNames.join("、")}
+                >
+                  {sessionNames.join("、")}
+                </p>
+              </>
+            ) : (
+              <p className="project-pick-empty">
+                前回開いていたタブはありません
+              </p>
+            )}
+            <button
+              type="button"
+              className="primary"
+              disabled={disabled || !canReopenSession}
+              onClick={onReopenLastSession}
+            >
+              前回のタブを開く
+            </button>
+          </div>
+        </section>
+      )}
 
       {status ? <span className="status-text project-gate-status">{status}</span> : null}
     </div>
@@ -1827,6 +2217,8 @@ export function GenerateView({
   const [batchLabel, setBatchLabel] = useState<BatchLabelMode>("none");
   const [batchScript, setBatchScript] = useState<BatchScriptMode>("none");
   const [batchFormat, setBatchFormat] = useState<ExportAudioFormat>("wav");
+  /** When true, muted lines are skipped and export indices are renumbered. */
+  const [batchExcludeMuted, setBatchExcludeMuted] = useState(true);
   const [batchSaving, setBatchSaving] = useState(false);
   const [bulkAddOpen, setBulkAddOpen] = useState(false);
   const [bulkAddInitialFile, setBulkAddInitialFile] = useState<File | undefined>(undefined);
@@ -1929,7 +2321,14 @@ export function GenerateView({
   const [nameEdit, setNameEdit] = useState(project?.name ?? "");
   const [lineFocusRequest, setLineFocusRequest] =
     useState<LineFocusRequest | null>(null);
-  const [existingProjects, setExistingProjects] = useState<string[]>([]);
+  const [existingProjects, setExistingProjects] = useState<ProjectListEntry[]>(
+    [],
+  );
+  const [projectListSort, setProjectListSort] = useState<ProjectListSort>(() =>
+    loadProjectListSort(),
+  );
+  const [lastProjectSession, setLastProjectSession] =
+    useState<ProjectSessionSnapshot | null>(() => loadLastProjectSession());
   const [loadPickName, setLoadPickName] = useState<string | null>(null);
   const [projectGateOpen, setProjectGateOpen] = useState(false);
   const [gateNameDraft, setGateNameDraft] = useState("");
@@ -1960,10 +2359,12 @@ export function GenerateView({
     count: number;
   } | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
-  const [emojiInsert, setEmojiInsert] = useState<{
+  const [tagOpen, setTagOpen] = useState(false);
+  const [textInsert, setTextInsert] = useState<{
     nonce: number;
-    emoji: string;
+    text: string;
     lineId: string;
+    caretOffset?: number;
   } | null>(null);
   const [dragOrder, setDragOrder] = useState<string[] | null>(null);
   const [draggingIds, setDraggingIds] = useState<string[]>([]);
@@ -1974,6 +2375,7 @@ export function GenerateView({
   openProjectsRef.current = openProjects;
   const selectedIdRef = useRef<string | null>(null);
   const selectedIdsRef = useRef<string[]>([]);
+  const deleteSelectionRef = useRef<() => boolean>(() => false);
   const selectionAnchorRef = useRef<string | null>(null);
   const displayOrderRef = useRef<string[]>([]);
   const lineGestureConsumedRef = useRef(false);
@@ -2031,9 +2433,10 @@ export function GenerateView({
     return selectedId ? [selectedId] : [];
   }, [project, selectedIdsByProject, selectedId]);
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const meanflow = isMeanflowSettings(settings);
   const panelSampling = project
     ? (samplingByProject[project.name] ?? project.defaultSampling)
-    : defaultSampling(isMeanflowSettings(settings));
+    : defaultSampling(meanflow);
   const panelSamplingRef = useRef(panelSampling);
   panelSamplingRef.current = panelSampling;
   selectedIdRef.current = selectedId;
@@ -2073,6 +2476,92 @@ export function GenerateView({
     line.id === selectedIdRef.current
       ? panelSamplingRef.current
       : line.sampling;
+
+  const meanflowRef = useRef(meanflow);
+  // MF ↔ RF: move leftover model-default step counts onto the new default.
+  useEffect(() => {
+    if (meanflowRef.current === meanflow) return;
+    const fromMeanflow = meanflowRef.current;
+    meanflowRef.current = meanflow;
+    const toSteps = defaultSampling(meanflow).numSteps;
+    const open = openProjectsRef.current;
+    if (open.length === 0) return;
+
+    let anyChanged = false;
+    const nextOpen = open.map((p) => {
+      const defaultSamplingNext = adaptSamplingStepsForModelSwitch(
+        p.defaultSampling,
+        fromMeanflow,
+        meanflow,
+      );
+      let linesChanged = false;
+      const lines = p.lines.map((l) => {
+        const nextSampling = adaptSamplingStepsForModelSwitch(
+          l.sampling,
+          fromMeanflow,
+          meanflow,
+        );
+        if (nextSampling === l.sampling) return l;
+        linesChanged = true;
+        return withLineSampling(l, nextSampling);
+      });
+      if (defaultSamplingNext === p.defaultSampling && !linesChanged) {
+        return p;
+      }
+      anyChanged = true;
+      return {
+        ...p,
+        defaultSampling: defaultSamplingNext,
+        lines,
+      };
+    });
+
+    let panelAdapted: SamplingParams | null = null;
+    const activeName = projectRef.current?.name;
+    setSamplingByProject((prev) => {
+      const next = { ...prev };
+      for (const p of open) {
+        const cur = next[p.name] ?? p.defaultSampling;
+        const adapted = adaptSamplingStepsForModelSwitch(
+          cur,
+          fromMeanflow,
+          meanflow,
+        );
+        next[p.name] = adapted;
+        if (p.name === activeName) panelAdapted = adapted;
+      }
+      return next;
+    });
+
+    if (panelAdapted) {
+      skipAutoApplySamplingJson.current = JSON.stringify(panelAdapted);
+      panelSamplingRef.current = panelAdapted;
+    }
+
+    if (!anyChanged) {
+      if (panelAdapted) {
+        setStatus(`ステップ数をモデルの目安（${toSteps}）に合わせました`);
+      }
+      return;
+    }
+
+    onOpenProjectsChange(nextOpen);
+    if (activeName) {
+      const active = nextOpen.find((p) => p.name === activeName);
+      if (active) {
+        projectRef.current = active;
+        onProjectChange(active);
+      }
+    }
+    for (let i = 0; i < nextOpen.length; i++) {
+      if (nextOpen[i] !== open[i]) {
+        void invoke("save_project_cmd", { project: nextOpen[i] }).catch(
+          () => {},
+        );
+      }
+    }
+    setStatus(`ステップ数をモデルの目安（${toSteps}）に合わせました`);
+  }, [meanflow, onOpenProjectsChange, onProjectChange]);
 
   const playerRef = useRef<LineAudioPlayer | null>(null);
   const persistChain = useRef(Promise.resolve());
@@ -2115,6 +2604,13 @@ export function GenerateView({
   const batchPlayActiveRef = useRef(false);
   const [batchPlayActive, setBatchPlayActive] = useState(false);
   const [playBatchActive, setPlayBatchActive] = useState(false);
+  /**
+   * While reordering (and briefly after release), ignore row focus/click so a
+   * textarea under the pointer can't steal the expanded/selected row.
+   */
+  const reorderGuardUntilRef = useRef(0);
+  const reorderGuardActive = () =>
+    dragRef.current != null || performance.now() < reorderGuardUntilRef.current;
   const dragRef = useRef<{
     id: string;
     ids: string[];
@@ -2166,12 +2662,21 @@ export function GenerateView({
             effectiveLineCaption(line, speakersRef.current),
             effectiveCfgScaleCaption(line, speakersRef.current),
             line.sampling,
+            isIrodoriV5(settings)
+              ? {
+                  voiceCaption: effectiveVoiceCaption(
+                    line,
+                    speakersRef.current,
+                  ),
+                  styleCaption: effectiveStyleCaption(line),
+                }
+              : null,
           ),
           wavPath: line.wavPath,
         });
       }
     }
-  }, [project, speakers, preparedTick]);
+  }, [project, speakers, preparedTick, settings]);
 
   useEffect(() => {
     if (project) setNameEdit(project.name);
@@ -2179,8 +2684,9 @@ export function GenerateView({
 
   const refreshProjectList = useCallback(async () => {
     try {
-      const names = await invoke<string[]>("list_projects_cmd");
-      setExistingProjects(names);
+      const entries = await invoke<ProjectListEntry[]>("list_projects_cmd");
+      setExistingProjects(entries);
+      const names = entries.map((e) => e.name);
       setLoadPickName((prev) => {
         if (prev && names.includes(prev)) return prev;
         const current = projectRef.current?.name;
@@ -2193,11 +2699,27 @@ export function GenerateView({
     }
   }, []);
 
+  const onProjectListSort = useCallback((sort: ProjectListSort) => {
+    setProjectListSort(sort);
+    saveProjectListSort(sort);
+  }, []);
+
   useEffect(() => {
     if (!project || projectGateOpen) {
       void refreshProjectList();
+      setLastProjectSession(loadLastProjectSession());
     }
   }, [project, projectGateOpen, refreshProjectList, settings.projectsRoot]);
+
+  useEffect(() => {
+    const names = openProjects.map((p) => p.name);
+    if (names.length === 0) return;
+    saveLastProjectSession(names, project?.name ?? null);
+    setLastProjectSession({
+      names,
+      activeName: project?.name ?? names[names.length - 1],
+    });
+  }, [openProjects, project?.name]);
 
   useEffect(() => {
     playerRef.current = new LineAudioPlayer({
@@ -2329,6 +2851,9 @@ export function GenerateView({
   /** v4 only: per-line style caption for 参照音源 speakers. */
   const showLineCaption =
     isIrodoriV4(settings) && usesStyleCaption(selectedSpeaker);
+  const showV5Conditions = isIrodoriV5(settings);
+  // Voice caption is always editable on v5 so users can try without a profile.
+  const showV5Voice = showV5Conditions;
 
   /** Apply project mutations to memory immediately; serialize disk saves only. */
   const persist = useCallback(
@@ -2717,7 +3242,8 @@ export function GenerateView({
     setGateBusy(true);
     try {
       await flushCurrentProject();
-      const names = await invoke<string[]>("list_projects_cmd");
+      const diskEntries = await invoke<ProjectListEntry[]>("list_projects_cmd");
+      const names = diskEntries.map((e) => e.name);
       if (names.includes(folderName) || names.includes(name)) {
         setStatus(
           `「${folderName}」は既に存在します。右側から読み込むか、別名を指定してください`,
@@ -2768,7 +3294,8 @@ export function GenerateView({
         return;
       }
 
-      const diskNames = await invoke<string[]>("list_projects_cmd");
+      const diskEntries = await invoke<ProjectListEntry[]>("list_projects_cmd");
+      const diskNames = diskEntries.map((e) => e.name);
       const openNames = openProjectsRef.current.map((p) => p.name);
       const newName = allocateCopyProjectName(
         source.name,
@@ -2808,10 +3335,14 @@ export function GenerateView({
               generatedSpeakerEmbedPath: variant.generatedSpeakerEmbedPath,
               generatedCaption: variant.generatedCaption,
               generatedCfgScaleCaption: variant.generatedCfgScaleCaption,
+              generatedVoiceCaption: variant.generatedVoiceCaption,
+              generatedStyleCaption: variant.generatedStyleCaption,
               generatedSampling: variant.generatedSampling
                 ? { ...variant.generatedSampling }
                 : variant.generatedSampling,
-              clipEdit: variant.clipEdit ? { ...variant.clipEdit } : variant.clipEdit,
+              clipEdit: variant.clipEdit
+                ? { ...variant.clipEdit }
+                : variant.clipEdit,
             });
           } catch {
             /* skip missing variant files */
@@ -2869,6 +3400,126 @@ export function GenerateView({
     } catch (e) {
       setStatus(`読み込み失敗: ${e}`);
     } finally {
+      setGateBusy(false);
+    }
+  };
+
+  /** Reopen the last non-empty tab set (multiple tabs supported). */
+  const reopenLastProjectSession = async () => {
+    const snap = loadLastProjectSession();
+    setLastProjectSession(snap);
+    if (!snap || snap.names.length === 0) {
+      setStatus("前回開いていたタブはありません");
+      return;
+    }
+
+    setGateBusy(true);
+    setModelLoadingLabel(
+      snap.names.length === 1
+        ? snap.names[0]
+        : `${snap.names.length} 個のタブ`,
+    );
+    setModelLoading(true);
+    try {
+      await flushCurrentProject();
+      cancelBatchPlayback({ stopAudio: true });
+      lineDraftsRef.current.clear();
+      readyCacheRef.current.clear();
+      synthInflight.current.clear();
+
+      const ok = await ensureWorker();
+      if (!ok) return;
+
+      const loaded: Project[] = [];
+      const missing: string[] = [];
+      for (const name of snap.names) {
+        try {
+          const raw = await invoke<Project>("load_project_cmd", { name });
+          const migrated = reconcileProjectSpeakers(
+            backfillProject(raw),
+            speakersRef.current,
+          );
+          if (migrated !== raw) {
+            try {
+              await invoke("save_project_cmd", { project: migrated });
+            } catch {
+              /* keep session even if snapshot persist fails */
+            }
+          }
+          loaded.push(migrated);
+        } catch {
+          missing.push(name);
+        }
+      }
+
+      if (loaded.length === 0) {
+        setStatus(
+          missing.length > 0
+            ? `前回のタブを開けませんでした（見つからない: ${missing.join("、")}）`
+            : "前回のタブを開けませんでした",
+        );
+        return;
+      }
+
+      const activeName =
+        (snap.activeName &&
+          loaded.some((p) => p.name === snap.activeName) &&
+          snap.activeName) ||
+        loaded[loaded.length - 1].name;
+      const active =
+        loaded.find((p) => p.name === activeName) ?? loaded[loaded.length - 1];
+
+      setProjectGateOpen(false);
+      setGateBusy(false);
+      setWorkerInfo("");
+      onOpenProjectsChange(loaded);
+      projectRef.current = active;
+      onActiveProjectChange(active.name);
+      onProjectNameDraft(active.name);
+      setNameEdit(active.name);
+      skipSamplingAutoApply.current = true;
+
+      setSelectedByProject((prev) => {
+        const next = { ...prev };
+        for (const p of loaded) {
+          if (next[p.name] === undefined) next[p.name] = null;
+        }
+        return next;
+      });
+      setSamplingByProject((prev) => {
+        const next = { ...prev };
+        for (const p of loaded) {
+          if (next[p.name] === undefined) next[p.name] = p.defaultSampling;
+        }
+        return next;
+      });
+
+      saveLastProjectSession(
+        loaded.map((p) => p.name),
+        active.name,
+      );
+      setLastProjectSession({
+        names: loaded.map((p) => p.name),
+        activeName: active.name,
+      });
+      void refreshProjectList();
+
+      if (missing.length > 0) {
+        setStatus(
+          `前回のタブを開きました（見つからない: ${missing.join("、")}）`,
+        );
+      } else {
+        setStatus(
+          loaded.length === 1
+            ? `「${active.name}」を開きました`
+            : `前回の ${loaded.length} 個のタブを開きました`,
+        );
+      }
+    } catch (e) {
+      setStatus(`前回のタブを開けませんでした: ${e}`);
+    } finally {
+      setModelLoading(false);
+      setModelLoadingLabel("");
       setGateBusy(false);
     }
   };
@@ -2996,13 +3647,26 @@ export function GenerateView({
     };
   }, [lineSelectionContextMenu]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" || e.repeat) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isTypingTarget(e.target)) return;
+      if (selectedIdsRef.current.length < 2) return;
+      if (!deleteSelectionRef.current()) return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const askConfirm = (message: string, onYes: () => void) => {
     setConfirm({ message, onYes });
   };
 
   const addEmptyLine = async () => {
     if (!projectRef.current) return;
-    setEmojiInsert(null);
+    setTextInsert(null);
     const lines = projectRef.current.lines;
     const activeId = selectedIdRef.current;
     const active =
@@ -3041,6 +3705,7 @@ export function GenerateView({
       return { ...prevProj, lines: next };
     });
     onSelectedId(line.id);
+    revealLine(line.id);
   };
 
   const addLinesFromTexts = async (
@@ -3822,7 +4487,11 @@ export function GenerateView({
     }
   };
 
-  const updateLine = async (id: string, patch: Partial<ProjectLine>) => {
+  const updateLine = async (
+    id: string,
+    patch: Partial<ProjectLine>,
+    reason: "debounce" | "commit" = "commit",
+  ) => {
     const affectsAsr =
       "text" in patch ||
       "readings" in patch ||
@@ -3830,9 +4499,15 @@ export function GenerateView({
       "speakerName" in patch ||
       "sampling" in patch ||
       "caption" in patch ||
-      "cfgScaleCaption" in patch;
-    let changed = false;
-    await persist((prev) => {
+      "cfgScaleCaption" in patch ||
+      "voiceCaption" in patch ||
+      "styleCaption" in patch;
+    const softText =
+      reason === "debounce" &&
+      "text" in patch &&
+      Object.keys(patch).length === 1;
+
+    const applyPatch = (prev: Project): Project => {
       const idx = prev.lines.findIndex((l) => l.id === id);
       if (idx < 0) return prev;
       const cur = prev.lines[idx];
@@ -3860,16 +4535,46 @@ export function GenerateView({
         }
         if (k === "audioFx") {
           return (
-            JSON.stringify(audioFxOf(nextLine)) === JSON.stringify(audioFxOf(cur))
+            JSON.stringify(audioFxOf(nextLine)) ===
+            JSON.stringify(audioFxOf(cur))
           );
         }
         return nextLine[k] === cur[k];
       });
       if (same) return prev;
-      changed = true;
       const lines = [...prev.lines];
       lines[idx] = nextLine;
       return { ...prev, lines };
+    };
+
+    // Mid-typing debounce: persist immediately in ref/disk, defer the React
+    // tree update so keystrokes stay high-priority over the full line list.
+    if (softText) {
+      const prev = projectRef.current;
+      if (!prev) return;
+      const next = applyPatch(prev);
+      if (next === prev) return;
+      projectRef.current = next;
+      startTransition(() => {
+        onProjectChange(next);
+      });
+      persistChain.current = persistChain.current.then(async () => {
+        try {
+          const latest = projectRef.current;
+          if (!latest) return;
+          await invoke("save_project_cmd", { project: latest });
+        } catch (e) {
+          setStatus(`保存失敗: ${e}`);
+        }
+      });
+      return;
+    }
+
+    let changed = false;
+    await persist((prev) => {
+      const next = applyPatch(prev);
+      if (next !== prev) changed = true;
+      return next;
     });
     if (changed && affectsAsr) invalidateAsr(id);
   };
@@ -3926,11 +4631,29 @@ export function GenerateView({
     if (targets.length < 2) return;
     const hasAudio = targets.some((l) => l.wavPath);
     const msg = hasAudio
-      ? `${targets.length} 行を削除しますか？（生成済みの音声も削除されます）`
-      : `${targets.length} 行を削除しますか？`;
+      ? `${targets.length} 行を削除しますか？生成済みの音声も消え、元に戻せません。`
+      : `${targets.length} 行を削除しますか？元に戻せません。`;
     askConfirm(msg, () => {
       void removeLines(targets.map((l) => l.id));
     });
+  };
+  deleteSelectionRef.current = () => {
+    if (busy || batchSaving || gateBusy || asrBusy || confirm) return false;
+    if (
+      batchSaveOpen ||
+      bulkAddOpen ||
+      projectGateOpen ||
+      annotationReview ||
+      replacePreview ||
+      linePlayContextMenu ||
+      lineSelectionContextMenu ||
+      tabContextMenu
+    ) {
+      return false;
+    }
+    if (dragRef.current || selectRef.current) return false;
+    deleteMultiSelectedLines();
+    return true;
   };
 
   const deleteLine = async (id: string) => {
@@ -3972,6 +4695,15 @@ export function GenerateView({
     });
     selectedIdRef.current = focusId;
     selectedIdsRef.current = unique;
+    if (unique.length > 1) {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active.closest(".line-list textarea, .line-text-wrap")
+      ) {
+        active.blur();
+      }
+    }
     if (!keepAnchor) selectionAnchorRef.current = focusId;
     if (focusId && focusId !== prevFocus) {
       abortSequentialOnLeaveLine(focusId);
@@ -4030,6 +4762,35 @@ export function GenerateView({
     else if (clientY > rect.bottom - margin) list.scrollTop += 18;
   };
 
+  /** Scroll the line list so the row is fully visible (no-op when already visible). */
+  const revealLine = (lineId: string) => {
+    const run = () => {
+      const list = lineListRef.current;
+      if (!list) return;
+      const row = list.querySelector<HTMLElement>(
+        `[data-line-id="${CSS.escape(lineId)}"]`,
+      );
+      if (!row) return;
+      const listRect = list.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      const pad = 8;
+      let delta = 0;
+      if (rowRect.top < listRect.top + pad) {
+        delta = rowRect.top - listRect.top - pad;
+      } else if (rowRect.bottom > listRect.bottom - pad) {
+        delta = rowRect.bottom - listRect.bottom + pad;
+        // Taller than the viewport: keep the row's top visible.
+        if (rowRect.height > listRect.height - pad * 2) {
+          delta = rowRect.top - listRect.top - pad;
+        }
+      }
+      if (Math.abs(delta) < 1) return;
+      list.scrollBy({ top: delta, behavior: "smooth" });
+    };
+    // Wait for the selected row to expand before measuring.
+    requestAnimationFrame(() => requestAnimationFrame(run));
+  };
+
   const detachDragListeners = useCallback(() => {
     const listeners = dragListenersRef.current;
     if (!listeners) return;
@@ -4063,6 +4824,7 @@ export function GenerateView({
       }
       const order = drag.order;
       const changed = commit && !sameIdOrder(drag.startOrder, order);
+      reorderGuardUntilRef.current = performance.now() + 250;
       dragRef.current = null;
       detachDragListeners();
       setDraggingIds([]);
@@ -4330,24 +5092,59 @@ export function GenerateView({
     }
   };
 
-  const insertEmoji = useCallback(
-    (emoji: string) => {
+  const insertTextAtCaret = useCallback(
+    (text: string, emptyMsg: string, caretOffset?: number) => {
       const targetId =
         selectedIdRef.current ?? projectRef.current?.lines[0]?.id ?? null;
       if (!targetId) {
-        setStatus("絵文字を挿入する行を選択してください");
+        setStatus(emptyMsg);
         return;
       }
       if (selectedIdRef.current !== targetId) {
         onSelectedId(targetId);
       }
-      setEmojiInsert({ nonce: Date.now(), emoji, lineId: targetId });
+      setTextInsert({
+        nonce: Date.now(),
+        text,
+        lineId: targetId,
+        caretOffset,
+      });
     },
     [onSelectedId],
   );
 
-  const onEmojiInsertConsumed = useCallback((nonce: number) => {
-    setEmojiInsert((prev) => (prev && prev.nonce === nonce ? null : prev));
+  const insertEmoji = useCallback(
+    (emoji: string) => {
+      insertTextAtCaret(emoji, "絵文字を挿入する行を選択してください");
+    },
+    [insertTextAtCaret],
+  );
+
+  const insertScopedTag = useCallback(
+    (tag: V5ScopedTagName) => {
+      const open = `<${tag}>`;
+      const close = `</${tag}>`;
+      insertTextAtCaret(
+        `${open}${close}`,
+        "タグを挿入する行を選択してください",
+        -close.length,
+      );
+      void wrapWithScopedTag;
+    },
+    [insertTextAtCaret],
+  );
+
+  const insertFreeformTagAtCaret = useCallback(
+    (body: string) => {
+      const tag = `[${body.trim() || "…"}]`;
+      insertTextAtCaret(tag, "タグを挿入する行を選択してください");
+      void insertFreeformTag;
+    },
+    [insertTextAtCaret],
+  );
+
+  const onTextInsertConsumed = useCallback((nonce: number) => {
+    setTextInsert((prev) => (prev && prev.nonce === nonce ? null : prev));
   }, []);
 
   const applySpeakerToAll = (source: ProjectLine) => {
@@ -4560,6 +5357,40 @@ export function GenerateView({
     );
   };
 
+  const applyV5ConditionsToAll = () => {
+    if (!selected) return;
+    const voiceCaption = selected.voiceCaption ?? "";
+    const styleCaption = selected.styleCaption ?? "";
+    askConfirm("声色・演技を全行に一括適用します。よろしいですか？", () => {
+      void persist((prev) => ({
+        ...prev,
+        lines: prev.lines.map((l) => ({ ...l, voiceCaption, styleCaption })),
+      }));
+      setStatus("全行に声色・演技を一括適用");
+    });
+  };
+
+  const applyV5ConditionsToSameSpeaker = () => {
+    if (!selected) return;
+    const voiceCaption = selected.voiceCaption ?? "";
+    const styleCaption = selected.styleCaption ?? "";
+    const { speakerEmbedPath, speakerName } = selected;
+    askConfirm(
+      `声色・演技を話者「${speakerName || "未選択"}」の全行に適用します。よろしいですか？`,
+      () => {
+        void persist((prev) => ({
+          ...prev,
+          lines: prev.lines.map((l) =>
+            l.speakerEmbedPath === speakerEmbedPath
+              ? { ...l, voiceCaption, styleCaption }
+              : l,
+          ),
+        }));
+        setStatus("同一話者に声色・演技を適用");
+      },
+    );
+  };
+
   const synthesizeVariant = async (
     line: ProjectLine,
     variantId: string,
@@ -4621,24 +5452,39 @@ export function GenerateView({
       const p = projectRef.current;
       if (!p) return finish(null);
       const fresh = p.lines.find((l) => l.id === line.id) ?? line;
-      if (!fresh.speakerEmbedPath) {
-        setStatus("話者を選択してください");
-        return finish(null);
-      }
       if (!fresh.text.trim()) {
         setStatus("テキストが空です");
         return finish(null);
       }
-
-      const speakerKey = speakerConditionKey(
+      const voiceCaptionUsed = effectiveVoiceCaption(
+        fresh,
         speakersRef.current,
-        fresh.speakerEmbedPath,
       );
+      const styleCaptionUsed = effectiveStyleCaption(fresh);
+      const v5VoiceOnly =
+        isIrodoriV5(settings) &&
+        !fresh.speakerEmbedPath.trim() &&
+        !!voiceCaptionUsed.trim();
+      if (!fresh.speakerEmbedPath.trim() && !v5VoiceOnly) {
+        setStatus(
+          isIrodoriV5(settings)
+            ? "話者を選ぶか、右の声色を入力してください"
+            : "話者を選択してください",
+        );
+        return finish(null);
+      }
+
+      const speakerKey = fresh.speakerEmbedPath.trim()
+        ? speakerConditionKey(speakersRef.current, fresh.speakerEmbedPath)
+        : `caption\0\0${voiceCaptionUsed.trim()}`;
       const captionUsed = effectiveLineCaption(fresh, speakersRef.current);
       const cfgCaptionUsed = effectiveCfgScaleCaption(
         fresh,
         speakersRef.current,
       );
+      const v5Key = isIrodoriV5(settings)
+        ? { voiceCaption: voiceCaptionUsed, styleCaption: styleCaptionUsed }
+        : null;
       const synthText = await prepareSynthAndNotify(fresh);
       const s = samplingForLine(fresh);
       const contentKey = lineContentKey(
@@ -4647,6 +5493,7 @@ export function GenerateView({
         captionUsed,
         cfgCaptionUsed,
         s,
+        v5Key,
       );
       const outPath = await invoke<string>("line_cache_wav_path", {
         projectName: p.name,
@@ -4674,6 +5521,8 @@ export function GenerateView({
               generatedSpeakerEmbedPath: speakerKey,
               generatedCaption: captionUsed,
               generatedCfgScaleCaption: cfgCaptionUsed,
+              generatedVoiceCaption: voiceCaptionUsed,
+              generatedStyleCaption: styleCaptionUsed,
               generatedSampling: generatedSamplingSnapshot(s),
             });
             return finish({
@@ -4718,55 +5567,27 @@ export function GenerateView({
       const sp = speakersRef.current.find(
         (x) => x.embedPath === fresh.speakerEmbedPath,
       );
-      const synthArgs: Record<string, unknown> = {
-        text: synthText,
-        outputWav: outPath,
-        numSteps: s.numSteps,
+      const built = buildGenerateSynthArgs({
+        synthText,
+        outPath,
         numCandidates: 1,
+        sampling: s,
+        settings,
+        sp,
+        embedPath: fresh.speakerEmbedPath,
+        captionUsed,
+        cfgCaptionUsed,
+        voiceCaptionUsed,
+        styleCaptionUsed,
         seed: randomSeed ? null : s.seed,
-        seconds: s.seconds,
-        durationScale: s.durationScale,
-        tScheduleMode: s.tScheduleMode,
-        swayCoeff: s.swayCoeff,
-        cfgGuidanceMode: s.cfgGuidanceMode,
-        cfgScaleText: s.cfgScaleText,
-        cfgScaleSpeaker: s.cfgScaleSpeaker,
-      };
-      if (sp?.kind === "ref") {
-        const wavs = sp.refWavs?.filter(Boolean);
-        if (wavs && wavs.length > 0) {
-          synthArgs.refWavs = wavs;
-          synthArgs.refWav = wavs[0];
-        } else if (sp.refWav) {
-          synthArgs.refWav = sp.refWav;
-        } else {
-          setStatus("参照音源が未設定の話者です");
-          return finish(null);
-        }
-      } else if (sp?.kind === "caption") {
-        if (!sp.caption?.trim()) {
-          setStatus("キャプションが未設定の話者です");
-          return finish(null);
-        }
-        synthArgs.caption = sp.caption;
-        synthArgs.noRef = true;
-        synthArgs.cfgScaleCaption = cfgCaptionUsed;
-      } else {
-        // trained / blend → ref_embed
-        synthArgs.refEmbed = fresh.speakerEmbedPath;
-      }
-      // v4: 行キャプションを話者キャプションに上書き・追記（ref / trained / blend 共通）
-      if (
-        isIrodoriV4(settings) &&
-        sp?.kind !== "caption" &&
-        captionUsed.trim()
-      ) {
-        synthArgs.caption = captionUsed.trim();
-        synthArgs.cfgScaleCaption = cfgCaptionUsed;
+      });
+      if ("error" in built) {
+        setStatus(built.error);
+        return finish(null);
       }
 
       const resp = await invoke<{ used_seed?: number }>("synthesize_line", {
-        args: synthArgs,
+        args: built.args,
       });
       const usedSeed =
         typeof resp.used_seed === "number" ? resp.used_seed : 0;
@@ -4787,6 +5608,7 @@ export function GenerateView({
           captionUsed,
           cfgCaptionUsed,
           s,
+          v5Key,
         ),
         wavPath: outPath,
       });
@@ -4802,6 +5624,10 @@ export function GenerateView({
           captionUsed,
           cfgCaptionUsed,
           s,
+          {
+            voiceCaption: voiceCaptionUsed,
+            styleCaption: styleCaptionUsed,
+          },
         ),
       };
       let updated = syncLineWavPath({
@@ -4813,6 +5639,8 @@ export function GenerateView({
         generatedSpeakerEmbedPath: speakerUsed,
         generatedCaption: captionUsed,
         generatedCfgScaleCaption: cfgCaptionUsed,
+        generatedVoiceCaption: voiceCaptionUsed,
+        generatedStyleCaption: styleCaptionUsed,
         generatedSampling: genSampling,
       });
       if (persistToLine) {
@@ -4899,6 +5727,10 @@ export function GenerateView({
       captionUsed,
       cfgCaptionUsed,
       s,
+      {
+        voiceCaption: effectiveVoiceCaption(fresh, speakersRef.current),
+        styleCaption: effectiveStyleCaption(fresh),
+      },
     );
     const current = normalizeLineVariants(fresh).map((v) =>
       inheritLineGeneration(fresh, v),
@@ -4931,6 +5763,8 @@ export function GenerateView({
           generatedSpeakerEmbedPath: snap.generatedSpeakerEmbedPath,
           generatedCaption: snap.generatedCaption,
           generatedCfgScaleCaption: snap.generatedCfgScaleCaption,
+          generatedVoiceCaption: snap.generatedVoiceCaption,
+          generatedStyleCaption: snap.generatedStyleCaption,
           generatedSampling: snap.generatedSampling,
         });
       }),
@@ -4959,26 +5793,41 @@ export function GenerateView({
     const p = projectRef.current;
     if (!p) return null;
     const fresh = p.lines.find((l) => l.id === line.id) ?? line;
-    if (!fresh.speakerEmbedPath) {
-      setStatus("話者を選択してください");
-      return null;
-    }
     if (!fresh.text.trim()) {
       setStatus("テキストが空です");
+      return null;
+    }
+    const voiceCaptionUsed = effectiveVoiceCaption(
+      fresh,
+      speakersRef.current,
+    );
+    const styleCaptionUsed = effectiveStyleCaption(fresh);
+    const v5VoiceOnly =
+      isIrodoriV5(settings) &&
+      !fresh.speakerEmbedPath.trim() &&
+      !!voiceCaptionUsed.trim();
+    if (!fresh.speakerEmbedPath.trim() && !v5VoiceOnly) {
+      setStatus(
+        isIrodoriV5(settings)
+          ? "話者を選ぶか、右の声色を入力してください"
+          : "話者を選択してください",
+      );
       return null;
     }
 
     const n = candidateCountForLine(fresh);
     const s = samplingForLine(fresh);
-    const speakerKey = speakerConditionKey(
-      speakersRef.current,
-      fresh.speakerEmbedPath,
-    );
+    const speakerKey = fresh.speakerEmbedPath.trim()
+      ? speakerConditionKey(speakersRef.current, fresh.speakerEmbedPath)
+      : `caption\0\0${voiceCaptionUsed.trim()}`;
     const captionUsed = effectiveLineCaption(fresh, speakersRef.current);
     const cfgCaptionUsed = effectiveCfgScaleCaption(
       fresh,
       speakersRef.current,
     );
+    const v5Key = isIrodoriV5(settings)
+      ? { voiceCaption: voiceCaptionUsed, styleCaption: styleCaptionUsed }
+      : null;
     const synthText = await prepareSynthAndNotify(fresh);
 
     const ids = Array.from({ length: n }, () => newVariantId());
@@ -4996,50 +5845,24 @@ export function GenerateView({
     const sp = speakersRef.current.find(
       (x) => x.embedPath === fresh.speakerEmbedPath,
     );
-    const synthArgs: Record<string, unknown> = {
-      text: synthText,
-      outputWav: paths[0],
+    const built = buildGenerateSynthArgs({
+      synthText,
+      outPath: paths[0],
       outputWavs: paths,
-      numSteps: s.numSteps,
       numCandidates: n,
+      sampling: s,
+      settings,
+      sp,
+      embedPath: fresh.speakerEmbedPath,
+      captionUsed,
+      cfgCaptionUsed,
+      voiceCaptionUsed,
+      styleCaptionUsed,
       seed: null,
-      seconds: s.seconds,
-      durationScale: s.durationScale,
-      tScheduleMode: s.tScheduleMode,
-      swayCoeff: s.swayCoeff,
-      cfgGuidanceMode: s.cfgGuidanceMode,
-      cfgScaleText: s.cfgScaleText,
-      cfgScaleSpeaker: s.cfgScaleSpeaker,
-    };
-    if (sp?.kind === "ref") {
-      const wavs = sp.refWavs?.filter(Boolean);
-      if (wavs && wavs.length > 0) {
-        synthArgs.refWavs = wavs;
-        synthArgs.refWav = wavs[0];
-      } else if (sp.refWav) {
-        synthArgs.refWav = sp.refWav;
-      } else {
-        setStatus("参照音源が未設定の話者です");
-        return null;
-      }
-    } else if (sp?.kind === "caption") {
-      if (!sp.caption?.trim()) {
-        setStatus("キャプションが未設定の話者です");
-        return null;
-      }
-      synthArgs.caption = sp.caption;
-      synthArgs.noRef = true;
-      synthArgs.cfgScaleCaption = cfgCaptionUsed;
-    } else {
-      synthArgs.refEmbed = fresh.speakerEmbedPath;
-    }
-    if (
-      isIrodoriV4(settings) &&
-      sp?.kind !== "caption" &&
-      captionUsed.trim()
-    ) {
-      synthArgs.caption = captionUsed.trim();
-      synthArgs.cfgScaleCaption = cfgCaptionUsed;
+    });
+    if ("error" in built) {
+      setStatus(built.error);
+      return null;
     }
 
     flushSync(() => {
@@ -5052,7 +5875,7 @@ export function GenerateView({
       const resp = await invoke<{
         used_seed?: number;
         output_wavs?: string[];
-      }>("synthesize_line", { args: synthArgs });
+      }>("synthesize_line", { args: built.args });
       const usedSeed =
         typeof resp.used_seed === "number" ? resp.used_seed : 0;
       const saved =
@@ -5081,6 +5904,10 @@ export function GenerateView({
             captionUsed,
             cfgCaptionUsed,
             s,
+            {
+              voiceCaption: voiceCaptionUsed,
+              styleCaption: styleCaptionUsed,
+            },
           ),
         });
       }
@@ -5093,6 +5920,7 @@ export function GenerateView({
           captionUsed,
           cfgCaptionUsed,
           s,
+          v5Key,
         ),
         wavPath: newVariants[0].wavPath,
       });
@@ -5123,6 +5951,8 @@ export function GenerateView({
               generatedSpeakerEmbedPath: speakerKey,
               generatedCaption: captionUsed,
               generatedCfgScaleCaption: cfgCaptionUsed,
+              generatedVoiceCaption: voiceCaptionUsed,
+              generatedStyleCaption: styleCaptionUsed,
               generatedSampling: generatedSamplingSnapshot(s),
             });
           }),
@@ -5164,12 +5994,20 @@ export function GenerateView({
     const p = projectRef.current;
     if (!p) return null;
     let fresh = p.lines.find((l) => l.id === line.id) ?? line;
-    if (!fresh.speakerEmbedPath) {
-      setStatus("話者を選択してください");
-      return null;
-    }
     if (!fresh.text.trim()) {
       setStatus("テキストが空です");
+      return null;
+    }
+    const voiceOnly =
+      isIrodoriV5(settings) &&
+      !fresh.speakerEmbedPath.trim() &&
+      !!effectiveVoiceCaption(fresh, speakersRef.current).trim();
+    if (!fresh.speakerEmbedPath.trim() && !voiceOnly) {
+      setStatus(
+        isIrodoriV5(settings)
+          ? "話者を選ぶか、右の声色を入力してください"
+          : "話者を選択してください",
+      );
       return null;
     }
 
@@ -5224,6 +6062,13 @@ export function GenerateView({
             effectiveLineCaption(fresh, speakersRef.current),
             effectiveCfgScaleCaption(fresh, speakersRef.current),
             samplingForLine(fresh),
+            {
+              voiceCaption: effectiveVoiceCaption(
+                fresh,
+                speakersRef.current,
+              ),
+              styleCaption: effectiveStyleCaption(fresh),
+            },
           ),
         };
         const updated = await appendVariants(fresh, [variant]);
@@ -5533,6 +6378,7 @@ export function GenerateView({
         const latest =
           projectRef.current?.lines.find((l) => l.id === item.line.id) ??
           item.line;
+        revealLine(latest.id);
         await startPlayback(latest, item.wavPath, item.variantId);
         if (gen !== batchPlayGenRef.current) return;
         await player.waitUntilInactive();
@@ -5869,7 +6715,7 @@ export function GenerateView({
     }
 
     if (playable.length === 0) {
-      requestOverwriteGenerate(line);
+      requestAppendGenerate(line);
       return;
     }
 
@@ -5896,23 +6742,25 @@ export function GenerateView({
     await playbackPromise;
   };
 
-  /** Generate all ungenerated / dirty lines from top to bottom. */
+  /** Append audio for ungenerated lines and lines whose held audio is all stale. */
   const generateBatchDirty = async () => {
     commitDrafts();
     const p = projectRef.current;
     if (!p || p.lines.length === 0) return;
 
     const targets = p.lines.filter(
-      (line) => line.text.trim() && isDirty(line, speakers),
+      (line) =>
+        line.text.trim() && lineNeedsFreshAudio(line, speakersRef.current),
     );
     if (targets.length === 0) {
       setStatus("未生成・要再生成の行はありません");
       return;
     }
 
-    const withExisting = targets.filter(
-      (line) => normalizeLineVariants(line).length > 0,
-    );
+    const appendOverflow = (line: ProjectLine) => {
+      const held = normalizeLineVariants(line).length;
+      return Math.max(0, held + candidateCountForLine(line) - MAX_LINE_VARIANTS);
+    };
     const run = () => {
       void (async () => {
         cancelBatchPlayback({ stopAudio: true });
@@ -5921,7 +6769,7 @@ export function GenerateView({
         const queue = createPipelinePlaybackQueue();
         const playbackPromise = runPipelinePlaybackLoop(gen, queue, {
           statusPrefix: "一括再生中…",
-          total: targets.length,
+          total: targets.filter((t) => !t.muted).length,
         });
 
         let ok = 0;
@@ -5934,7 +6782,7 @@ export function GenerateView({
             projectRef.current?.lines.find((l) => l.id === targets[i].id) ??
             targets[i];
           if (!line.text.trim()) continue;
-          if (!isDirty(line, speakers)) continue;
+          if (!lineNeedsFreshAudio(line, speakersRef.current)) continue;
 
           const sampling =
             line.id === panelOwnerId ? panelSnap : line.sampling;
@@ -5943,12 +6791,13 @@ export function GenerateView({
           const individual = multiGenerateModeOf(sampling) === "individual";
           const result = await synthesizeLineAudio(
             line,
-            "overwrite",
+            "append",
             individual
               ? {
                   abortGen: gen,
                   onVariant: ({ line: readyLine, variant }) => {
                     if (gen !== batchPlayGenRef.current) return;
+                    if (readyLine.muted) return;
                     queue.push({
                       line: readyLine,
                       wavPath: variant.wavPath,
@@ -5961,7 +6810,7 @@ export function GenerateView({
           await persistChain.current;
           if (result) {
             ok += 1;
-            if (!individual) {
+            if (!individual && !result.line.muted) {
               const primary = result.newVariants[0];
               if (primary) {
                 queue.push({
@@ -5988,11 +6837,16 @@ export function GenerateView({
       })();
     };
 
-    if (withExisting.length > 0) {
-      askConfirm(
-        `要再生成の ${targets.length} 行を各行の生成数で上書きします。既存音声がある ${withExisting.length} 行は破棄されます。続行しますか？`,
-        run,
-      );
+    const dropping = targets
+      .map((line) => appendOverflow(line))
+      .filter((n) => n > 0);
+    if (dropping.length > 0) {
+      const total = dropping.reduce((sum, n) => sum + n, 0);
+      const msg =
+        dropping.length === 1
+          ? `追加すると古い音声から ${total} 件削除されます。元に戻せません。続行しますか？`
+          : `${dropping.length} 行で古い音声が削除されます（合計 ${total} 件）。元に戻せません。続行しますか？`;
+      askConfirm(msg, run);
       return;
     }
     run();
@@ -6017,6 +6871,7 @@ export function GenerateView({
       for (const line of p.lines) {
         if (gen !== batchPlayGenRef.current) return;
         if (!line.text.trim()) continue;
+        if (line.muted) continue;
         let playWav: string | null = null;
         let playVariantId: string | null = null;
         for (const variant of normalizeLineVariants(line)) {
@@ -6038,6 +6893,7 @@ export function GenerateView({
           await player.waitSilenceMs(silenceMs);
           if (gen !== batchPlayGenRef.current) return;
         }
+        revealLine(line.id);
         await startPlayback(line, playWav, playVariantId);
         if (gen !== batchPlayGenRef.current) return;
         await player.waitUntilInactive();
@@ -6068,19 +6924,21 @@ export function GenerateView({
     commitDrafts();
     const p = projectRef.current;
     const fresh = p?.lines.find((l) => l.id === line.id) ?? line;
-    let wav = fresh.wavPath;
-    const pathOk = wavPathMatchesLine(fresh);
-    const exists =
-      wav && pathOk
-        ? await invoke<boolean>("file_exists", { path: wav })
-        : false;
-    if (!wav || !pathOk || !exists || isDirty(fresh, speakers)) {
-      const result = await synthesizeLineAudio(fresh, "overwrite");
-      const primary = result?.newVariants[0];
-      if (!result || !primary) return null;
-      return { wav: primary.wavPath, line: result.line };
+    // Export held audio as-is, even when the line is stale.
+    // Synthesize only when nothing playable is on disk.
+    for (const variant of normalizeLineVariants(fresh)) {
+      if (!variant.wavPath || !wavPathMatchesLine(fresh, variant.wavPath)) {
+        continue;
+      }
+      const exists = await invoke<boolean>("file_exists", {
+        path: variant.wavPath,
+      });
+      if (exists) return { wav: variant.wavPath, line: fresh };
     }
-    return { wav, line: fresh };
+    const result = await synthesizeLineAudio(fresh, "append");
+    const primary = result?.newVariants[0];
+    if (!result || !primary) return null;
+    return { wav: primary.wavPath, line: result.line };
   };
 
   const collectExistingVariantWavs = async (
@@ -6231,6 +7089,7 @@ export function GenerateView({
     setBatchLabel("none");
     setBatchScript("none");
     setBatchFormat(exportAudioFormatOf(settings));
+    setBatchExcludeMuted(true);
     setBatchSaveOpen(true);
   };
 
@@ -6255,9 +7114,11 @@ export function GenerateView({
     setBatchSaving(true);
     try {
       const resolved: { wavs: string[]; line: ProjectLine; idx: number }[] = [];
+      let exportIdx = 0;
       for (let i = 0; i < p.lines.length; i++) {
         const line = p.lines[i];
         if (!line.text.trim()) continue;
+        if (batchExcludeMuted && line.muted) continue;
         setStatus(`一括保存: 準備中 ${i + 1}/${p.lines.length}`);
         const got = await ensureLineWav(line);
         if (!got) {
@@ -6269,7 +7130,12 @@ export function GenerateView({
           setStatus(`一括保存中断: ${i + 1} 行目の音声がありません`);
           return;
         }
-        resolved.push({ wavs, line: got.line, idx: i + 1 });
+        exportIdx += 1;
+        resolved.push({
+          wavs,
+          line: got.line,
+          idx: batchExcludeMuted ? exportIdx : i + 1,
+        });
       }
 
       if (resolved.length === 0) {
@@ -6434,7 +7300,9 @@ export function GenerateView({
             newName={projectNameDraft}
             onNewName={onProjectNameDraft}
             onCreate={startProject}
-            existingNames={existingProjects}
+            existingProjects={existingProjects}
+            listSort={projectListSort}
+            onListSort={onProjectListSort}
             selectedName={loadPickName}
             onSelectName={setLoadPickName}
             onLoad={() => void loadProjectByName(loadPickName)}
@@ -6442,6 +7310,8 @@ export function GenerateView({
             status={status}
             disabled={gateBusy}
             openNames={openProjects.map((p) => p.name)}
+            lastSession={lastProjectSession}
+            onReopenLastSession={() => void reopenLastProjectSession()}
           />
         </div>
         {confirm && (
@@ -6557,16 +7427,35 @@ export function GenerateView({
             </button>
           </div>
           <div className="row project-file-actions">
-            <button
-              type="button"
-              className={emojiOpen ? "active-toggle" : ""}
-              disabled={busy || batchSaving || gateBusy}
-              onClick={() => setEmojiOpen((v) => !v)}
-              title="Emoji Palette"
-              aria-expanded={emojiOpen}
-            >
-              Emoji
-            </button>
+            {isIrodoriV5(settings) ? (
+              <button
+                type="button"
+                className={tagOpen ? "active-toggle" : ""}
+                disabled={busy || batchSaving || gateBusy}
+                onClick={() => {
+                  setTagOpen((v) => !v);
+                  setEmojiOpen(false);
+                }}
+                title="タグパレット"
+                aria-expanded={tagOpen}
+              >
+                Tags
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={emojiOpen ? "active-toggle" : ""}
+                disabled={busy || batchSaving || gateBusy}
+                onClick={() => {
+                  setEmojiOpen((v) => !v);
+                  setTagOpen(false);
+                }}
+                title="Emoji Palette"
+                aria-expanded={emojiOpen}
+              >
+                Emoji
+              </button>
+            )}
             <button
               type="button"
               disabled={busy || batchSaving || gateBusy}
@@ -6595,7 +7484,7 @@ export function GenerateView({
               className="primary"
               disabled={busy || asrBusy || project.lines.length === 0}
               onClick={() => void generateBatchDirty()}
-              title="未生成・要再生成の行を上から順に、各行の生成数で上書き生成"
+              title="未生成・要再生成の行に、各行の生成数だけ音声を追加します"
             >
               生成
             </button>
@@ -6640,7 +7529,15 @@ export function GenerateView({
         </header>
 
         <div className="panel-body script-body">
-          <EmojiPalette open={emojiOpen} onInsert={insertEmoji} />
+          {isIrodoriV5(settings) ? (
+            <TagPalette
+              open={tagOpen}
+              onInsertScoped={insertScopedTag}
+              onInsertFreeform={insertFreeformTagAtCaret}
+            />
+          ) : (
+            <EmojiPalette open={emojiOpen} onInsert={insertEmoji} />
+          )}
           <div
             ref={lineListDropRef}
             className={`line-list-wrap ${lineListDropOver ? "doc-drop-active" : ""}`}
@@ -6702,10 +7599,16 @@ export function GenerateView({
                       selectedId === line.id ? "active" : ""
                     } ${generating ? "generating" : ""} ${
                       draggingIds.includes(line.id) ? "dragging" : ""
-                    }${compactUnselected ? " compact-unselected" : ""}`}
+                    }${compactUnselected ? " compact-unselected" : ""}${
+                      line.muted ? " muted" : ""
+                    }`}
                     onPointerDown={(e) => onLinePointerDown(e, line.id, i)}
                     onContextMenu={(e) => {
-                      if (isInteractiveLineTarget(e.target)) return;
+                      if (isInteractiveLineTarget(e.target)) {
+                        const el =
+                          e.target instanceof Element ? e.target : null;
+                        if (!el?.closest(".drag-handle, .line-idx")) return;
+                      }
                       const ids = selectedIdsRef.current;
                       if (ids.length < 2 || !ids.includes(line.id)) return;
                       e.preventDefault();
@@ -6721,6 +7624,7 @@ export function GenerateView({
                         lineGestureConsumedRef.current = false;
                         return;
                       }
+                      if (reorderGuardActive()) return;
                       abortSequentialOnLeaveLine(line.id);
                       onSelectedId(line.id);
                       syncPanelFromLine(line);
@@ -6740,7 +7644,10 @@ export function GenerateView({
                       >
                         ⋮⋮
                       </span>
-                      <span className="line-idx" title="ドラッグで範囲選択">
+                      <span
+                        className="line-idx"
+                        title="ドラッグで範囲選択。複数選択は Delete か右クリックで削除"
+                      >
                         {i + 1}
                       </span>
                       <SpeakerSelect
@@ -6897,10 +7804,39 @@ export function GenerateView({
                         </button>
                         <button
                           type="button"
-                          className="line-btn line-btn-delete danger"
-                          title="削除"
+                          className={`line-btn line-btn-mute${
+                            line.muted ? " is-muted" : ""
+                          }`}
+                          aria-pressed={!!line.muted}
+                          title={
+                            line.muted
+                              ? "ミュート解除（連続再生に戻す）"
+                              : "ミュート（連続再生でスキップ）"
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
+                            void updateLine(line.id, { muted: !line.muted });
+                          }}
+                        >
+                          <IconVolume muted={!!line.muted} />
+                        </button>
+                        <button
+                          type="button"
+                          className="line-btn line-btn-delete danger"
+                          title={
+                            selectedIdSet.has(line.id) && selectedIds.length > 1
+                              ? `選択した ${selectedIds.length} 行を削除`
+                              : "この行を削除"
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (
+                              selectedIdSet.has(line.id) &&
+                              selectedIds.length > 1
+                            ) {
+                              deleteMultiSelectedLines();
+                              return;
+                            }
                             void deleteLine(line.id);
                           }}
                         >
@@ -6912,12 +7848,23 @@ export function GenerateView({
                     </div>
                     <AutoTextarea
                       value={line.text}
-                      onChange={(text) => void updateLine(line.id, { text })}
+                      onChange={(text, reason) =>
+                        void updateLine(line.id, { text }, reason ?? "commit")
+                      }
                       onDraftChange={(text) => {
+                        // Ref only while typing — scheduling annotation detect
+                        // here races IME/keystrokes with Python IPC + list rerenders.
                         lineDraftsRef.current.set(line.id, text);
-                        scheduleAnnotationRefresh();
                       }}
                       onFocusLine={() => {
+                        if (
+                          reorderGuardActive() &&
+                          selectedIdRef.current !== line.id
+                        ) {
+                          const el = document.activeElement;
+                          if (el instanceof HTMLElement) el.blur();
+                          return;
+                        }
                         abortSequentialOnLeaveLine(line.id);
                         onSelectedId(line.id);
                         syncPanelFromLine(line);
@@ -6941,11 +7888,11 @@ export function GenerateView({
                           : null
                       }
                       insertRequest={
-                        emojiInsert && emojiInsert.lineId === line.id
-                          ? emojiInsert
+                        textInsert && textInsert.lineId === line.id
+                          ? textInsert
                           : null
                       }
-                      onInsertConsumed={onEmojiInsertConsumed}
+                      onInsertConsumed={onTextInsertConsumed}
                       onSplit={(before, after) =>
                         splitLineAt(line.id, before, after)
                       }
@@ -7259,7 +8206,8 @@ export function GenerateView({
           onToggle={() => setSamplingCollapsed((v) => !v)}
           onApplyAll={applySamplingToAll}
           onApplySameSpeaker={applySamplingToSameSpeaker}
-          fixedStrength={isMeanflowSettings(settings)}
+          fixedStrength={meanflow}
+          v5Scales={showV5Conditions}
         />
         <AudioAdjustmentPanel
           volume={selected?.volume ?? 1}
@@ -7283,6 +8231,26 @@ export function GenerateView({
           }
           separatingVocals={separatingVocals}
         />
+        {showV5Conditions ? (
+          <V5ConditionPanel
+            voiceCaption={
+              selected
+                ? (selected.voiceCaption ?? selectedSpeaker?.caption ?? "")
+                : ""
+            }
+            styleCaption={selected?.styleCaption ?? ""}
+            showVoice={showV5Voice}
+            disabled={!selected}
+            collapsed={captionCollapsed}
+            onToggle={() => setCaptionCollapsed((v) => !v)}
+            onChange={(patch) => {
+              if (!selected) return;
+              void updateLine(selected.id, patch);
+            }}
+            onApplyAll={applyV5ConditionsToAll}
+            onApplySameSpeaker={applyV5ConditionsToSameSpeaker}
+          />
+        ) : null}
         {showLineCaption && (
           <CaptionPanel
             value={selected ? lineCaptionOf(selected) : ""}
@@ -7562,6 +8530,24 @@ export function GenerateView({
                   aria-label="保存タイプ"
                 />
               </label>
+              <label>
+                ミュートした行
+                <BoundedSelect
+                  value={batchExcludeMuted ? "exclude" : "include"}
+                  options={[
+                    { value: "exclude", label: "除外する" },
+                    { value: "include", label: "含める" },
+                  ]}
+                  onChange={(v) => setBatchExcludeMuted(v === "exclude")}
+                  disabled={batchSaving}
+                  aria-label="ミュートした行"
+                />
+              </label>
+              {batchExcludeMuted && (
+                <p className="hint">
+                  ミュートした行は音声・台本・字幕から外し、番号を振り直します。
+                </p>
+              )}
               {batchMode === "individual" && (
                 <p className="hint">
                   1行に複数の音声があるときは、番号を 001-1, 001-2 のように枝番付きで保存します。行の保存ボタンでも同じ規則です。
@@ -7693,7 +8679,9 @@ export function GenerateView({
                 newName={gateNameDraft}
                 onNewName={setGateNameDraft}
                 onCreate={() => void createProjectByName(gateNameDraft)}
-                existingNames={existingProjects}
+                existingProjects={existingProjects}
+                listSort={projectListSort}
+                onListSort={onProjectListSort}
                 selectedName={loadPickName}
                 onSelectName={setLoadPickName}
                 onLoad={() => void loadProjectByName(loadPickName)}
@@ -7701,6 +8689,8 @@ export function GenerateView({
                 status={status}
                 disabled={gateBusy}
                 openNames={openProjects.map((p) => p.name)}
+                lastSession={lastProjectSession}
+                onReopenLastSession={() => void reopenLastProjectSession()}
               />
             </div>
           </div>

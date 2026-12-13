@@ -16,6 +16,7 @@ import {
   defaultSampling,
   DEFAULT_VOCAL_SEPARATOR_MODEL,
   isIrodoriV4,
+  isIrodoriV5,
   isMeanflowSettings,
   sliceAutoFixSettings,
   sliceReviewSettings,
@@ -29,7 +30,16 @@ type Props = {
   onSettingsChange?: (s: AppSettings) => void;
 };
 
-type TrainInputMode = "raw" | "sliced";
+type TrainInputMode = "raw" | "sliced" | "reuse";
+
+type TrainReuseJobInfo = {
+  jobDir: string;
+  speakerName: string;
+  slicedDir: string;
+  slicedFrom: string;
+  slicedDirUsable: boolean;
+  hasExclusions: boolean;
+};
 type SliceMethod = "silence" | "silero";
 
 type TrainProgress = {
@@ -56,6 +66,7 @@ type TrainResumeInfo = {
 const ANNOUNCE_STORAGE_KEY = "irodori.trainAnnounceDone";
 const VOCAL_SEP_STORAGE_KEY = "irodori.trainVocalSeparate";
 const SLICE_METHOD_STORAGE_KEY = "irodori.trainSliceMethod";
+const PENDING_REVIEW_JOB_KEY = "irodori.pendingSliceReviewJob";
 
 let reviewReadyAudio: HTMLAudioElement | null = null;
 
@@ -311,10 +322,12 @@ function parseSliceMethod(raw: string | null | undefined): SliceMethod {
 function TrainInputModeTabs({
   inputMode,
   disabled,
+  allowReuse,
   onChange,
 }: {
   inputMode: TrainInputMode;
   disabled?: boolean;
+  allowReuse?: boolean;
   onChange: (mode: TrainInputMode) => void;
 }) {
   return (
@@ -357,6 +370,26 @@ function TrainInputModeTabs({
             すでに分割した mp3 / mp4 / wav をそのまま学習
           </span>
         </button>
+        {allowReuse ? (
+          <button
+            type="button"
+            role="tab"
+            className={`train-input-mode-btn${inputMode === "reuse" ? " active" : ""}`}
+            aria-selected={inputMode === "reuse"}
+            disabled={disabled}
+            onClick={() => onChange("reuse")}
+          >
+            <span className="train-input-mode-title">
+              過去ジョブから
+              {inputMode === "reuse" ? (
+                <span className="train-input-mode-badge">選択中</span>
+              ) : null}
+            </span>
+            <span className="train-input-mode-desc">
+              studio_jobs や同じ形式のフォルダのスライスと選定結果で再学習
+            </span>
+          </button>
+        ) : null}
       </div>
     </div>
   );
@@ -422,10 +455,20 @@ export function TrainView({
   onRunningChange,
   onSettingsChange,
 }: Props) {
-  const engineLabel = isIrodoriV4(settings) ? "v4" : "v3";
+  const engineLabel = isIrodoriV5(settings)
+    ? "v5"
+    : isIrodoriV4(settings)
+      ? "v4"
+      : "v3";
   const paths = activePaths(settings);
+  const allowReuseJobMode = isIrodoriV4(settings) || isIrodoriV5(settings);
   const [inputDir, setInputDir] = useState("");
   const [inputMode, setInputMode] = useState<TrainInputMode>("raw");
+  const [reuseJobDir, setReuseJobDir] = useState("");
+  const [reuseSlicedDir, setReuseSlicedDir] = useState("");
+  const [reuseInspect, setReuseInspect] = useState<TrainReuseJobInfo | null>(
+    null,
+  );
   const [speakerName, setSpeakerName] = useState("");
   const [trainSpeed, setTrainSpeed] = useState(1);
   const [logs, setLogs] = useState<string[]>([]);
@@ -489,6 +532,11 @@ export function TrainView({
 
   useEffect(() => {
     if (!reviewJobDir || reviewReadOnly) return;
+    try {
+      localStorage.setItem(PENDING_REVIEW_JOB_KEY, reviewJobDir);
+    } catch {
+      /* ignore */
+    }
     playReviewReadyChime();
     const scrollTop = () => {
       layoutRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -664,13 +712,35 @@ export function TrainView({
           if (info.sliceMethod) {
             setSliceMethodPersist(parseSliceMethod(info.sliceMethod));
           }
+          if (info.inputDir) setInputDir(info.inputDir);
+          if (info.speakerName) setSpeakerName(info.speakerName);
           if (info.pausedForReview && info.jobDir) {
             setReviewReadOnly(false);
             setReviewJobDir(info.jobDir);
+            return;
           }
         }
+        try {
+          const saved = localStorage.getItem(PENDING_REVIEW_JOB_KEY)?.trim();
+          if (saved) {
+            setReviewReadOnly(false);
+            setReviewJobDir(saved);
+          }
+        } catch {
+          /* ignore */
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        try {
+          const saved = localStorage.getItem(PENDING_REVIEW_JOB_KEY)?.trim();
+          if (saved) {
+            setReviewReadOnly(false);
+            setReviewJobDir(saved);
+          }
+        } catch {
+          /* ignore */
+        }
+      });
 
     return () => {
       cancelled = true;
@@ -683,6 +753,12 @@ export function TrainView({
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
   }, [logs]);
+
+  useEffect(() => {
+    if (!allowReuseJobMode && inputMode === "reuse") {
+      setInputMode("raw");
+    }
+  }, [allowReuseJobMode, inputMode]);
 
   /** コピー＆ペーストで付く前後の " / ' を除去 */
   const stripPathQuotes = (raw: string): string => {
@@ -712,6 +788,65 @@ export function TrainView({
   const pickFolder = async () => {
     const selected = await open({ directory: true, multiple: false });
     if (typeof selected === "string") applyInputDir(selected);
+  };
+
+  const refreshReuseInspect = useCallback(
+    async (job: string, slicedOverride?: string) => {
+      const jd = stripPathQuotes(job);
+      if (!jd) {
+        setReuseInspect(null);
+        return;
+      }
+      try {
+        const ov = slicedOverride?.trim()
+          ? stripPathQuotes(slicedOverride)
+          : null;
+        const info = await invoke<TrainReuseJobInfo>(
+          "inspect_train_reuse_job_cmd",
+          {
+            jobDir: jd,
+            slicedOverride: ov,
+          },
+        );
+        setReuseInspect(info);
+        if (info.speakerName) {
+          setSpeakerName((cur) => (cur.trim() ? cur : info.speakerName));
+        }
+        if (!ov && info.slicedDir) {
+          setReuseSlicedDir(info.slicedDir);
+        }
+      } catch (e) {
+        setReuseInspect(null);
+        setStatus(String(e));
+      }
+    },
+    [],
+  );
+
+  const pickReuseJobFolder = async () => {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "過去の studio_jobs のジョブフォルダ",
+    });
+    if (typeof selected !== "string") return;
+    const path = stripPathQuotes(selected);
+    setReuseJobDir(path);
+    await refreshReuseInspect(path, reuseSlicedDir);
+  };
+
+  const pickReuseSlicedFolder = async () => {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "スライス済み音声フォルダ",
+    });
+    if (typeof selected !== "string") return;
+    const path = stripPathQuotes(selected);
+    setReuseSlicedDir(path);
+    if (reuseJobDir.trim()) {
+      await refreshReuseInspect(reuseJobDir, path);
+    }
   };
 
   const playDoneAnnounce = useCallback(
@@ -855,11 +990,21 @@ export function TrainView({
 
   const startJob = async (opts?: { resume?: TrainResumeInfo }) => {
     const resume = opts?.resume;
-    const folder = stripPathQuotes(resume?.inputDir ?? inputDir);
+    const uiMode = resume?.inputMode ?? inputMode;
+    const isReuseStart =
+      !resume && inputMode === "reuse" && allowReuseJobMode;
+    const folder = isReuseStart
+      ? stripPathQuotes(reuseSlicedDir)
+      : stripPathQuotes(resume?.inputDir ?? inputDir);
     const name = (resume?.speakerName ?? speakerName).trim();
+    const reuseJob = stripPathQuotes(reuseJobDir);
     // 新規開始は UI の inputMode、再開は保存済み mode を使う
     const mode = (
-      (resume?.inputMode ?? inputMode) === "sliced" ? "sliced" : "raw"
+      uiMode === "reuse"
+        ? "reuse"
+        : uiMode === "sliced"
+          ? "sliced"
+          : "raw"
     ) as TrainInputMode;
     const speedRaw = resume?.speed ?? trainSpeed;
     const speed = Math.min(
@@ -887,7 +1032,34 @@ export function TrainView({
       setVocalModel(model);
       setSliceMethodPersist(method);
     }
-    if (!folder || !name) {
+    if (mode === "reuse" && !resume) {
+      if (!reuseJob) {
+        setStatus("過去のジョブフォルダを選んでください");
+        return;
+      }
+      if (!folder) {
+        setStatus("スライス済みの音声フォルダを指定してください");
+        return;
+      }
+      try {
+        const check = await invoke<TrainReuseJobInfo>(
+          "inspect_train_reuse_job_cmd",
+          { jobDir: reuseJob, slicedOverride: folder },
+        );
+        if (!check.slicedDirUsable) {
+          setStatus("スライス済みフォルダに wav が見つかりません");
+          return;
+        }
+        await invoke("patch_train_job_source_paths_cmd", {
+          jobDir: reuseJob,
+          slicedDir: folder,
+          speakerName: name || null,
+        });
+      } catch (e) {
+        setStatus(String(e));
+        return;
+      }
+    } else if (!folder || !name) {
       setStatus("音声フォルダと話者名を入力してください");
       return;
     }
@@ -906,12 +1078,16 @@ export function TrainView({
         inputDir: folder,
         speakerName: name,
         inputMode: mode,
-        speed,
-        vocalSeparate: doVocal,
+        speed: mode === "reuse" ? 1 : speed,
+        vocalSeparate: mode === "reuse" ? false : doVocal,
         vocalModel: model,
         jobDir: resume?.jobDir || null,
-        reviewMode: (resume?.reviewMode as SliceReviewMode) || reviewMode,
+        reviewMode:
+          mode === "reuse"
+            ? "skip"
+            : (resume?.reviewMode as SliceReviewMode) || reviewMode,
         sliceMethod: method,
+        reuseFromJob: mode === "reuse" && !resume ? reuseJob : null,
       });
     } catch (e) {
       setRunning(false);
@@ -920,6 +1096,25 @@ export function TrainView({
   };
 
   const start = () => {
+    if (inputMode === "reuse" && allowReuseJobMode) {
+      const job = stripPathQuotes(reuseJobDir);
+      const sliced = stripPathQuotes(reuseSlicedDir);
+      const name = speakerName.trim();
+      if (!job) {
+        setStatus("過去のジョブフォルダを選んでください");
+        return;
+      }
+      if (!sliced || !reuseInspect?.slicedDirUsable) {
+        setStatus("スライス済みの音声フォルダを指定してください");
+        return;
+      }
+      if (!name) {
+        setStatus("話者名を入力してください");
+        return;
+      }
+      setConfirmOpen(true);
+      return;
+    }
     const folder = stripPathQuotes(inputDir);
     const name = speakerName.trim();
     if (!folder || !name) {
@@ -951,13 +1146,52 @@ export function TrainView({
     void startJob({ resume: resumeInfo });
   };
 
+  const openReviewJobFolder = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "レビュー待ちのジョブフォルダを選択（studio_jobs 内）",
+      });
+      const path = typeof selected === "string" ? selected : null;
+      if (!path) return;
+      setResumeInfo((prev) =>
+        prev && prev.jobDir === path
+          ? { ...prev, pausedForReview: true }
+          : {
+              inputDir: path,
+              speakerName: speakerName.trim() || "resume",
+              inputMode: inputMode,
+              jobDir: path,
+              speed: trainSpeed,
+              vocalSeparate,
+              vocalModel,
+              reviewMode,
+              sliceMethod,
+              pausedForReview: true,
+            },
+      );
+      setReviewReadOnly(false);
+      setReviewJobDir(path);
+      setStatus("保存済みのフラグ・除外を読み込みます");
+    } catch (e) {
+      setStatus(String(e));
+    }
+  };
+
   const discardResume = async () => {
     try {
       await invoke("clear_train_resume");
     } catch {
       /* */
     }
+    try {
+      localStorage.removeItem(PENDING_REVIEW_JOB_KEY);
+    } catch {
+      /* */
+    }
     setResumeInfo(null);
+    setReviewJobDir(null);
   };
 
   const modelOptions = (() => {
@@ -994,6 +1228,11 @@ export function TrainView({
           onContinue={() => {
             const jd = reviewJobDir;
             setReviewJobDir(null);
+            try {
+              localStorage.removeItem(PENDING_REVIEW_JOB_KEY);
+            } catch {
+              /* */
+            }
             if (!resumeInfo && jd) {
               void startJob({
                 resume: {
@@ -1042,7 +1281,13 @@ export function TrainView({
           <TrainInputModeTabs
             inputMode={inputMode}
             disabled={running}
-            onChange={setInputMode}
+            allowReuse={allowReuseJobMode}
+            onChange={(mode) => {
+              setInputMode(mode);
+              if (mode !== "reuse") {
+                setReuseInspect(null);
+              }
+            }}
           />
           {inputMode === "raw" ? (
             <SliceMethodTabs
@@ -1051,26 +1296,93 @@ export function TrainView({
               onChange={setSliceMethodPersist}
             />
           ) : null}
-          <label>
-            {inputMode === "sliced"
-              ? "スライス済み音声フォルダ"
-              : "音声フォルダ"}
-            <div className="row">
-              <input
-                value={inputDir}
-                onChange={(e) => applyInputDir(e.target.value)}
-                placeholder={
-                  inputMode === "sliced"
-                    ? "分割済みの mp3 / mp4 / wav が入ったフォルダ"
-                    : "mp3 / mp4 / wav が入ったフォルダ"
-                }
-                disabled={running}
-              />
-              <button type="button" onClick={pickFolder} disabled={running}>
-                参照
-              </button>
-            </div>
-          </label>
+          {inputMode === "reuse" ? (
+            <>
+              <label>
+                過去のジョブフォルダ
+                <div className="row">
+                  <input
+                    value={reuseJobDir}
+                    onChange={(e) => {
+                      const v = stripPathQuotes(e.target.value);
+                      setReuseJobDir(v);
+                    }}
+                    onBlur={() => void refreshReuseInspect(reuseJobDir, reuseSlicedDir)}
+                    placeholder="studio_jobs 内、または同じ構成で移したフォルダ"
+                    disabled={running}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickReuseJobFolder()}
+                    disabled={running}
+                  >
+                    参照
+                  </button>
+                </div>
+              </label>
+              <label>
+                スライス済み音声フォルダ
+                <div className="row">
+                  <input
+                    value={reuseSlicedDir}
+                    onChange={(e) =>
+                      setReuseSlicedDir(stripPathQuotes(e.target.value))
+                    }
+                    onBlur={() =>
+                      void refreshReuseInspect(reuseJobDir, reuseSlicedDir)
+                    }
+                    placeholder="ジョブ内にないときは wav の入ったフォルダ"
+                    disabled={running}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void pickReuseSlicedFolder()}
+                    disabled={running}
+                  >
+                    参照
+                  </button>
+                </div>
+              </label>
+              {reuseInspect && !reuseInspect.slicedDirUsable ? (
+                <p className="hint">
+                  ジョブ内にスライスが見つかりません。上でフォルダを指定してください。
+                </p>
+              ) : null}
+              {reuseInspect?.hasExclusions ? (
+                <p className="hint">
+                  保存済みの除外リストを使って学習します。
+                </p>
+              ) : (
+                <p className="hint">
+                  除外リストが無い場合は全クリップを使います。
+                </p>
+              )}
+              <p className="hint">
+                現在のエンジン（{engineLabel}）向けに新しい話者埋め込みとして学習します。
+              </p>
+            </>
+          ) : (
+            <label>
+              {inputMode === "sliced"
+                ? "スライス済み音声フォルダ"
+                : "音声フォルダ"}
+              <div className="row">
+                <input
+                  value={inputDir}
+                  onChange={(e) => applyInputDir(e.target.value)}
+                  placeholder={
+                    inputMode === "sliced"
+                      ? "分割済みの mp3 / mp4 / wav が入ったフォルダ"
+                      : "mp3 / mp4 / wav が入ったフォルダ"
+                  }
+                  disabled={running}
+                />
+                <button type="button" onClick={pickFolder} disabled={running}>
+                  参照
+                </button>
+              </div>
+            </label>
+          )}
           <label>
             話者名
             <input
@@ -1080,6 +1392,8 @@ export function TrainView({
               disabled={running}
             />
           </label>
+          {inputMode !== "reuse" ? (
+          <>
           <label className={`param-field${speedAltered ? " is-speed-altered" : ""}`}>
             <span className="param-label">
               音源速度 ({trainSpeed.toFixed(2)}
@@ -1226,7 +1540,7 @@ export function TrainView({
                 }
               />
             </label>
-            {reviewMode === "auto" && (
+            {inputMode !== "reuse" && reviewMode === "auto" && (
               <>
                 <div className="slice-review-settings-grid">
                   <label>
@@ -1273,6 +1587,8 @@ export function TrainView({
               </>
             )}
           </div>
+          </>
+          ) : null}
           <div className="row">
             <button
               type="button"
@@ -1284,7 +1600,9 @@ export function TrainView({
                 ? "実行中…"
                 : reviewJobDir
                   ? "レビュー待ち"
-                  : "学習開始"}
+                  : inputMode === "reuse"
+                    ? "再学習を開始"
+                    : "学習開始"}
             </button>
             {running && (
               <button
@@ -1328,6 +1646,15 @@ export function TrainView({
                 </button>
               </>
             )}
+            {!running && !reviewJobDir && (
+              <button
+                type="button"
+                onClick={() => void openReviewJobFolder()}
+                title="studio_jobs 内のジョブを選ぶと、保存済みフラグのままレビューを再開します"
+              >
+                ジョブからレビューを開く
+              </button>
+            )}
             <label className="train-announce-check" title="学習完了時、学習した声で「学習終了しました」と発話します">
               <input
                 type="checkbox"
@@ -1349,21 +1676,26 @@ export function TrainView({
             </p>
           )}
           <p className="hint">
-            {inputMode === "sliced"
+            {inputMode === "reuse"
+              ? "過去ジョブのスライスと選定結果を使い、現在のエンジン向けに話者埋め込みを学習します。"
+              : inputMode === "sliced"
               ? "分割済みクリップをそのまま使い、データ準備 → 話者埋め込みの学習を実行します。"
               : sliceMethod === "silero"
                 ? "音声の形式変換（すでに wav なら省略）→ Silero VAD で発話区間に分割 → データ準備 → 話者埋め込みの学習、までを自動で順に実行します。初回のみ ONNX モデルを導入します。"
                 : "音声の形式変換（すでに wav なら省略）→ 無音区間で分割 → データ準備 → 話者埋め込みの学習、までを自動で順に実行します。"}
-            {vocalSeparate
+            {inputMode !== "reuse" && vocalSeparate
               ? inputMode === "raw"
                 ? " ボーカル分離はスライスより前に実行し、Vocals のみの WAV を後段に渡します（to_wav は省略）。"
                 : " ボーカル分離を各クリップに適用してから学習します。"
               : ""}
-            音源速度が 1.00 以外のときは、スライス後に各クリップへピッチ維持の速度調整をかけてから学習します（元フォルダは書き換えません）。
-            {sliceReviewSettings(settings).autoFix?.enabled !== false
+            {inputMode !== "reuse"
+              ? " 音源速度が 1.00 以外のときは、スライス後に各クリップへピッチ維持の速度調整をかけてから学習します（元フォルダは書き換えません）。"
+              : ""}
+            {inputMode !== "reuse" &&
+            sliceReviewSettings(settings).autoFix?.enabled !== false
               ? " スライス後 Auto Fix が有効なときは、残響（WPE＋後期残響抑制）・こもり（tilt EQ）・低 SNR を機械的に整えてからレビューへ進みます。"
               : ""}
-            学習中は生成・設定画面へは移動できません。設定のエンジン版（v3/v4）に応じた
+            学習中は生成・設定画面へは移動できません。設定のエンジン版に応じた
             YAML / Checkpoint が使われます。
           </p>
           <pre className="log-view" ref={logRef}>
@@ -1411,6 +1743,7 @@ export function TrainView({
               </p>
               <TrainInputModeTabs
                 inputMode={inputMode}
+                allowReuse={allowReuseJobMode}
                 onChange={setInputMode}
               />
               {inputMode === "raw" ? (
@@ -1419,6 +1752,18 @@ export function TrainView({
                   onChange={setSliceMethodPersist}
                 />
               ) : null}
+              {inputMode === "reuse" ? (
+                <>
+                  <label>
+                    過去のジョブフォルダ
+                    <input value={reuseJobDir} readOnly />
+                  </label>
+                  <label>
+                    スライス済み音声フォルダ
+                    <input value={reuseSlicedDir} readOnly />
+                  </label>
+                </>
+              ) : (
               <label>
                 {inputMode === "sliced"
                   ? "スライス済み音声フォルダ"
@@ -1433,6 +1778,7 @@ export function TrainView({
                   </button>
                 </div>
               </label>
+              )}
               <label>
                 話者名
                 <input

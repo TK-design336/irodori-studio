@@ -14,7 +14,12 @@ import type {
   Project,
   SpeakerInfo,
 } from "./types";
-import { isIrodoriV4, isMeanflowSettings } from "./types";
+import {
+  isIrodoriV4,
+  isIrodoriV5,
+  isMeanflowSettings,
+  normalizeIrodoriVersion,
+} from "./types";
 import { applyAppearance } from "./lib/accent";
 import "./App.css";
 
@@ -251,11 +256,31 @@ function App() {
         </nav>
         <div className="topbar-meta">
           <span
-            className={`pill ${isIrodoriV4(settings) ? "ver-v4" : "ver-v3"}`}
+            className={`pill ${
+              isIrodoriV5(settings)
+                ? "ver-v5"
+                : isIrodoriV4(settings)
+                  ? "ver-v4"
+                  : "ver-v3"
+            }`}
             title="設定で切替"
           >
-            {isIrodoriV4(settings) ? "v4" : "v3"}
+            {normalizeIrodoriVersion(settings.irodoriVersion)}
           </span>
+          {isIrodoriV4(settings) ? (
+            <span
+              className={`pill ver-v4-model ${
+                isMeanflowSettings(settings) ? "ver-mf" : "ver-rf"
+              }`}
+              title={
+                isMeanflowSettings(settings)
+                  ? "v4.1 MF（設定で切替）"
+                  : "v4.1（設定で切替）"
+              }
+            >
+              {isMeanflowSettings(settings) ? "MF" : "RF"}
+            </span>
+          ) : null}
           {validation && (
             <span
               className={`pill ${
@@ -315,6 +340,7 @@ function App() {
             speakers={speakers}
             onSpeakersChanged={refreshSpeakers}
             isV4={isIrodoriV4(settings)}
+            isV5={isIrodoriV5(settings)}
             meanflow={isMeanflowSettings(settings)}
           />
         </div>

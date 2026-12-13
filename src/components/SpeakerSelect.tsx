@@ -51,8 +51,7 @@ function SpeakerSelectInner({
   useEffect(() => {
     if (menuOpen) return;
     setSortFlyoutOpen(false);
-    sort.resetSort();
-  }, [menuOpen, sort.resetSort]);
+  }, [menuOpen]);
 
   const options = useMemo(() => {
     const sorted = sortAndFilterSpeakers(

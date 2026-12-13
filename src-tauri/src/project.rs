@@ -21,6 +21,15 @@ pub struct SamplingParams {
     pub cfg_guidance_mode: String,
     pub cfg_scale_text: f64,
     pub cfg_scale_speaker: f64,
+    /// v5: voice caption CFG (default 3 when absent).
+    #[serde(default)]
+    pub cfg_scale_voice: Option<f64>,
+    /// v5: style caption CFG (default 5 when absent).
+    #[serde(default)]
+    pub cfg_scale_style: Option<f64>,
+    /// v5: inline tag CFG (default 5 when absent).
+    #[serde(default)]
+    pub cfg_scale_tag: Option<f64>,
 }
 
 impl Default for SamplingParams {
@@ -37,6 +46,9 @@ impl Default for SamplingParams {
             cfg_guidance_mode: "independent".into(),
             cfg_scale_text: 3.0,
             cfg_scale_speaker: 5.0,
+            cfg_scale_voice: Some(3.0),
+            cfg_scale_style: Some(5.0),
+            cfg_scale_tag: Some(5.0),
         }
     }
 }
@@ -93,6 +105,20 @@ pub struct LineVariant {
     pub wav_path: String,
     #[serde(default)]
     pub clip_edit: Option<ClipEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_speaker_embed_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_cfg_scale_caption: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_voice_caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_style_caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_sampling: Option<SamplingParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +162,16 @@ pub struct ProjectLine {
     pub cfg_scale_caption: Option<f64>,
     #[serde(default)]
     pub generated_cfg_scale_caption: Option<f64>,
+    /// v5: voice caption override for caption speakers.
+    #[serde(default)]
+    pub voice_caption: Option<String>,
+    #[serde(default)]
+    pub generated_voice_caption: Option<String>,
+    /// v5: style / delivery caption.
+    #[serde(default)]
+    pub style_caption: Option<String>,
+    #[serde(default)]
+    pub generated_style_caption: Option<String>,
     pub volume: f64,
     pub speed: f64,
     /// Pitch shift in semitones. Missing in old projects → 0 (unchanged).
@@ -146,6 +182,9 @@ pub struct ProjectLine {
     pub audio_fx: AudioFx,
     #[serde(default)]
     pub clip_edit: Option<ClipEdit>,
+    /// Excluded from sequential playback (UI greys the row out).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,21 +327,39 @@ pub fn load_project(projects_root: &str, name: &str) -> Result<Project, String> 
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
-pub fn list_projects(projects_root: &str) -> Result<Vec<String>, String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectListEntry {
+    pub name: String,
+    /// Unix epoch milliseconds from project.json mtime (0 if unavailable).
+    pub updated_at_ms: u64,
+}
+
+pub fn list_projects(projects_root: &str) -> Result<Vec<ProjectListEntry>, String> {
     let root = Path::new(projects_root);
     if !root.is_dir() {
         return Ok(vec![]);
     }
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        if path.is_dir() && path.join("project.json").is_file() {
-            names.push(entry.file_name().to_string_lossy().to_string());
+        let json = path.join("project.json");
+        if path.is_dir() && json.is_file() {
+            let updated_at_ms = fs::metadata(&json)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            entries.push(ProjectListEntry {
+                name: entry.file_name().to_string_lossy().to_string(),
+                updated_at_ms,
+            });
         }
     }
-    names.sort();
-    Ok(names)
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 /// Move the on-disk project folder to the OS recycle bin/trash.

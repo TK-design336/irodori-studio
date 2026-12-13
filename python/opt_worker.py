@@ -208,36 +208,49 @@ def _default_num_steps() -> int:
 
 def handle_load(req: dict[str, Any]) -> None:
     global RUNTIME
-    key = RuntimeKey(
-        checkpoint=str(req["checkpoint"]),
-        model_device=str(req.get("model_device", "cuda")),
-        codec_repo=str(req.get("codec_repo", "Aratako/Semantic-DACVAE-Japanese-32dim")),
-        model_precision=str(req.get("model_precision", "fp32")),
-        codec_device=str(req.get("codec_device", "cuda")),
-        codec_precision=str(req.get("codec_precision", "fp32")),
-        compile_model=False,
-        compile_dynamic=False,
-    )
+    import inspect as _inspect
+
+    key_kwargs: dict[str, Any] = {
+        "checkpoint": str(req["checkpoint"]),
+        "model_device": str(req.get("model_device", "cuda")),
+        "codec_repo": str(req.get("codec_repo", "Aratako/Semantic-DACVAE-Japanese-32dim")),
+        "model_precision": str(req.get("model_precision", "fp32")),
+        "codec_device": str(req.get("codec_device", "cuda")),
+        "codec_precision": str(req.get("codec_precision", "fp32")),
+    }
+    # v4 RuntimeKey accepts compile_*; v5 dropped those fields.
+    _rk_params = set(_inspect.signature(RuntimeKey).parameters)
+    if "compile_model" in _rk_params:
+        key_kwargs["compile_model"] = False
+    if "compile_dynamic" in _rk_params:
+        key_kwargs["compile_dynamic"] = False
+    key = RuntimeKey(**key_kwargs)
+    # Keep stdout JSON-only: codec / SilentCipher print status lines on stdout.
+    _stdout = sys.stdout
     try:
+        sys.stdout = sys.stderr
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         RUNTIME = InferenceRuntime.from_key(key)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         meanflow = _is_meanflow()
-        respond(
-            True,
-            status="loaded",
-            checkpoint=key.checkpoint,
-            meanflow=meanflow,
-            default_num_steps=4 if meanflow else 40,
-        )
     except Exception as exc:
+        sys.stdout = _stdout
         text = str(exc).lower()
         if "meanflow" in text or "flow_parameterization" in text:
             respond(False, error="このチェックポイントには、いまの Irodori では対応していません")
             return
         raise
+    finally:
+        sys.stdout = _stdout
+    respond(
+        True,
+        status="loaded",
+        checkpoint=key.checkpoint,
+        meanflow=meanflow,
+        default_num_steps=4 if meanflow else 40,
+    )
 
 
 def handle_encode_refs(req: dict[str, Any]) -> None:
@@ -278,6 +291,14 @@ def handle_encode_refs(req: dict[str, Any]) -> None:
         respond(False, error="encode_unsupported")
 
 
+def _opt_str(req: dict[str, Any], key: str) -> str | None:
+    raw = req.get(key)
+    if raw in (None, "", "null"):
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
 def handle_synthesize(req: dict[str, Any]) -> None:
     global RUNTIME
     if RUNTIME is None:
@@ -289,12 +310,12 @@ def handle_synthesize(req: dict[str, Any]) -> None:
     seconds_raw = req.get("seconds")
     seconds = None if seconds_raw in (None, "", "null") else float(seconds_raw)
 
-    ref_embed_raw = req.get("ref_embed")
+    ref_embed = _opt_str(req, "ref_embed")
     ref_wav_raw = req.get("ref_wav")
     ref_wavs_raw = req.get("ref_wavs")  # list[str] | None
-    caption_raw = req.get("caption")
-    ref_embed = str(ref_embed_raw).strip() if ref_embed_raw not in (None, "", "null") else None
-    caption = str(caption_raw).strip() if caption_raw not in (None, "", "null") else None
+    caption = _opt_str(req, "caption")
+    voice_caption = _opt_str(req, "voice_caption")
+    style_caption = _opt_str(req, "style_caption")
 
     # Build ref_wavs list; prefer explicit ref_wavs, fall back to single ref_wav.
     ref_wavs: list[str] | None = None
@@ -325,15 +346,10 @@ def handle_synthesize(req: dict[str, Any]) -> None:
         ]
     num_candidates = max(1, len(out_paths))
 
-    # Pass ref_wavs to SamplingRequest if supported (v4.1+); fall back gracefully.
-    sr_kwargs: dict[str, Any] = dict(
-        text=str(req["text"]),
-        caption=caption,
-        ref_embed=ref_embed,
-        no_ref=False,
-    )
     import inspect as _inspect
     _sr_params = set(_inspect.signature(SamplingRequest).parameters)
+    is_v5 = "voice_caption" in _sr_params and "style_caption" in _sr_params
+
     ref_latents_raw = req.get("ref_latents")
     ref_latent_raw = req.get("ref_latent")
     ref_latents: list[str] | None = None
@@ -345,18 +361,6 @@ def handle_synthesize(req: dict[str, Any]) -> None:
         if ref_latent_raw not in (None, "", "null")
         else None
     )
-    no_ref = bool(req.get("no_ref", False))
-    if caption is not None and not ref_embed and not ref_wav and not ref_latents and not ref_latent:
-        no_ref = True
-    sr_kwargs["no_ref"] = no_ref
-    if "ref_latents" in _sr_params and ref_latents:
-        sr_kwargs["ref_latents"] = ref_latents
-    elif "ref_latent" in _sr_params and ref_latent:
-        sr_kwargs["ref_latent"] = ref_latent
-    elif "ref_wavs" in _sr_params and ref_wavs:
-        sr_kwargs["ref_wavs"] = ref_wavs
-    elif ref_wav:
-        sr_kwargs["ref_wav"] = ref_wav
 
     raw_steps = req.get("num_steps", None)
     if raw_steps in (None, "", "null"):
@@ -364,14 +368,13 @@ def handle_synthesize(req: dict[str, Any]) -> None:
     else:
         num_steps = int(raw_steps)
 
-    sampling = SamplingRequest(
-        **sr_kwargs,
+    common_kwargs: dict[str, Any] = dict(
+        text=str(req["text"]),
         num_candidates=num_candidates,
         seconds=seconds,
         duration_scale=float(req.get("duration_scale", 1.0)),
         num_steps=num_steps,
         cfg_scale_text=float(req.get("cfg_scale_text", 3.0)),
-        cfg_scale_caption=float(req.get("cfg_scale_caption", 3.0)),
         cfg_scale_speaker=float(req.get("cfg_scale_speaker", 5.0)),
         cfg_guidance_mode=str(req.get("cfg_guidance_mode", "independent")),
         seed=seed,
@@ -379,6 +382,55 @@ def handle_synthesize(req: dict[str, Any]) -> None:
         sway_coeff=float(req.get("sway_coeff", -1.0)),
         context_kv_cache=bool(req.get("context_kv_cache", True)),
     )
+
+    if is_v5:
+        # Voice comes from at most one of: ref / embed / voice_caption.
+        sr_kwargs: dict[str, Any] = dict(
+            voice_caption=voice_caption,
+            style_caption=style_caption,
+            ref_embed=ref_embed if not voice_caption else None,
+        )
+        if voice_caption:
+            pass  # no reference audio / latents with a voice caption
+        elif "ref_latents" in _sr_params and ref_latents:
+            sr_kwargs["ref_latents"] = ref_latents
+        elif "ref_latent" in _sr_params and ref_latent:
+            sr_kwargs["ref_latent"] = ref_latent
+        elif "ref_wavs" in _sr_params and ref_wavs:
+            sr_kwargs["ref_wavs"] = ref_wavs
+        elif ref_wav:
+            sr_kwargs["ref_wav"] = ref_wav
+        sampling = SamplingRequest(
+            **sr_kwargs,
+            **common_kwargs,
+            cfg_scale_voice=float(req.get("cfg_scale_voice", 3.0)),
+            cfg_scale_style=float(req.get("cfg_scale_style", 5.0)),
+            cfg_scale_tag=float(req.get("cfg_scale_tag", 5.0)),
+        )
+    else:
+        # v3 / v4: caption + no_ref + cfg_scale_caption.
+        sr_kwargs = dict(
+            caption=caption,
+            ref_embed=ref_embed,
+            no_ref=False,
+        )
+        no_ref = bool(req.get("no_ref", False))
+        if caption is not None and not ref_embed and not ref_wav and not ref_latents and not ref_latent:
+            no_ref = True
+        sr_kwargs["no_ref"] = no_ref
+        if "ref_latents" in _sr_params and ref_latents:
+            sr_kwargs["ref_latents"] = ref_latents
+        elif "ref_latent" in _sr_params and ref_latent:
+            sr_kwargs["ref_latent"] = ref_latent
+        elif "ref_wavs" in _sr_params and ref_wavs:
+            sr_kwargs["ref_wavs"] = ref_wavs
+        elif ref_wav:
+            sr_kwargs["ref_wav"] = ref_wav
+        sampling = SamplingRequest(
+            **sr_kwargs,
+            **common_kwargs,
+            cfg_scale_caption=float(req.get("cfg_scale_caption", 3.0)),
+        )
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -451,7 +503,10 @@ def main() -> int:
                 sys.stderr.write(
                     f"[opt_worker] synthesize text={text_preview!r} "
                     f"ref_embed={req.get('ref_embed')!r} ref_wav={req.get('ref_wav')!r} "
-                    f"caption={req.get('caption')!r} no_ref={req.get('no_ref')!r}\n"
+                    f"caption={req.get('caption')!r} "
+                    f"voice_caption={req.get('voice_caption')!r} "
+                    f"style_caption={req.get('style_caption')!r} "
+                    f"no_ref={req.get('no_ref')!r}\n"
                 )
                 sys.stderr.flush()
                 handle_synthesize(req)

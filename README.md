@@ -12,7 +12,7 @@ https://youtu.be/amY91Y1t_7g
 
 ## 機能概要
 
-- **設定**: 初回はルート指定、Outputs / Python / Checkpoint の自動推定、v3 / v4 切替、precision / device、ライト／ダーク差し色
+- **設定**: 初回はルート指定、Outputs / Python / Checkpoint の自動推定、v3 / v4 / v5 切替、precision / device、ライト／ダーク差し色
 - **ライブ**: マイク音声認識（ローカル sherpa-onnx または Web Speech）から即合成。自動キュー／テキスト欄、WASAPI による出力デバイス切替（仮想ケーブル可）、エコー対策
 - **話者**: 埋め込み・ブレンド・参照音源・キャプションの一覧、メタデータ（本名・性別・年齢帯・タグ）、検索・並び替え・種別/タグフィルタ、一覧のサイド表示、リネーム／削除（ゴミ箱へ）。参照 wav の区間トリム
 - **学習**: 元音声・動画から（to_wav → slice）またはスライス済みフォルダから → 任意のボーカル分離 → 任意の話者分離 → スライス Auto Fix → スライスレビュー → dataset → prepare_manifest → train。中断からの再開、スライスは無音分割または Silero VAD
@@ -31,18 +31,19 @@ https://youtu.be/amY91Y1t_7g
 
 ## 前提
 
-- IrodoriTTS **v3** または **v4** がインストール済み
+- IrodoriTTS **v3**、**v4**、または **v5** がインストール済み
   - 初回起動時は設定画面で Irodori ルート（インストールフォルダ）を指定する
   - Outputs / Python / Checkpoint はそのルートから自動推定（手修正可）
   - 実インストール先が違う場合は設定画面でルートを選び直す
-- 設定画面でエンジン版（v3 / v4）を選択。版ごとにルート / Checkpoint / Outputs / Python を保持
+- 設定画面でエンジン版（v3 / v4 / v5）を選択。版ごとにルート / Checkpoint / Outputs / Python を保持
 - venv: `{irodoriRoot}\.venv\Scripts\python.exe`
 - Checkpoint は Hugging Face キャッシュを優先して自動推定します（`HF_HUB_CACHE` / `HF_HOME` / `%USERPROFILE%\.cache\huggingface\hub`）
   - v3: `...\hub\models--Aratako--Irodori-TTS-500M-v3\snapshots\<revision>\model.safetensors`
   - v4: `...\hub\models--Aratako--Irodori-TTS-v4.1-Small\snapshots\<revision>\model.safetensors`（無ければ v4-Small）
+  - v5: `...\hub\models--Aratako--Irodori-TTS-v5-Small\snapshots\<revision>\model.safetensors`
   - `<revision>` は Hugging Face のコミット ID（スナップショットフォルダ名）
   - ルート配下の `checkpoints/` はキャッシュに無いときの予備
-- **v3 Embedding は v4 非互換**（再学習が必要）。Outputs も版ごとに分けること
+- **v3 / v4 / v5 の Embedding は互いに非互換**（再学習が必要）。Outputs も版ごとに分けること
 - **ffmpeg / ffprobe はアプリ同梱**（Windows）。ユーザが別途インストールする必要はない
 
 開発時は `npm run tauri dev` の前に `scripts/fetch-ffmpeg.mjs` が gyan.dev の essentials ビルドを `vendor/ffmpeg/` へ取得します。

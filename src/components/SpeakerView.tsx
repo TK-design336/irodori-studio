@@ -18,6 +18,8 @@ type Props = {
   speakers: SpeakerInfo[];
   onSpeakersChanged: () => void;
   isV4: boolean;
+  /** v5: caption profiles are voice captions; multi-ref like v4. */
+  isV5?: boolean;
   meanflow?: boolean;
 };
 
@@ -74,7 +76,14 @@ function addUniqueTag(tags: string[], raw: string): string[] {
   return [...tags, tag];
 }
 
-export function SpeakerView({ speakers, onSpeakersChanged, isV4, meanflow = false }: Props) {
+export function SpeakerView({
+  speakers,
+  onSpeakersChanged,
+  isV4,
+  isV5 = false,
+  meanflow = false,
+}: Props) {
+  const captionProfiles = isV4 || isV5;
   // ── 折りたたみ状態 ──
   const [manageCollapsed, setManageCollapsed] = useState(false);
   const [blendCollapsed, setBlendCollapsed] = useState(false);
@@ -319,11 +328,15 @@ export function SpeakerView({ speakers, onSpeakersChanged, isV4, meanflow = fals
     let refWavs: string[] | null = null;
     let caption: string | null = null;
 
-    if (isV4) {
+    if (captionProfiles) {
       const wavList = profileRefWavs.map(stripPathQuotes).filter(Boolean);
       const hasCap = profileCaption.trim().length > 0;
       if (wavList.length === 0 && !hasCap) {
-        setProfileMsg("参照音源またはキャプションのいずれかを入力してください");
+        setProfileMsg(
+          isV5
+            ? "参照音源または声色のいずれかを入力してください"
+            : "参照音源またはキャプションのいずれかを入力してください",
+        );
         return;
       }
       kind = wavList.length > 0 ? "ref" : "caption";
@@ -615,7 +628,7 @@ export function SpeakerView({ speakers, onSpeakersChanged, isV4, meanflow = fals
     }
   };
 
-  const showRefCapSplit = !isV4;
+  const showRefCapSplit = !captionProfiles;
 
   const listSearchField = (
     <div className="speaker-list-search">
@@ -842,9 +855,11 @@ export function SpeakerView({ speakers, onSpeakersChanged, isV4, meanflow = fals
             <div className="speaker-add-header">
               <h4>話者追加</h4>
               <span className="hint">
-                {isV4
-                  ? "v4 は統合モデルのため、参照音源とキャプションを1つの話者として管理します。参照音源は複数指定可能です。"
-                  : "Embedding 学習なし。参照音源はゼロショットクローン、キャプションは声デザインです（VoiceDesign 系 Checkpoint が必要）。参照音源は複数指定可能です。"}
+                {isV5
+                  ? "v5 は声色（Voice caption）と参照音源を別々に指定します（同時には使えません）。演技は生成画面で指定します。"
+                  : isV4
+                    ? "v4 は統合モデルのため、参照音源とキャプションを1つの話者として管理します。参照音源は複数指定可能です。"
+                    : "Embedding 学習なし。参照音源はゼロショットクローン、キャプションは声デザインです（VoiceDesign 系 Checkpoint が必要）。参照音源は複数指定可能です。"}
               </span>
             </div>
 
@@ -937,14 +952,16 @@ export function SpeakerView({ speakers, onSpeakersChanged, isV4, meanflow = fals
             </label>
 
             {/* 参照音源フィールド（ref / v4共通） */}
-            {(isV4 || profileKind === "ref") && (
+            {(captionProfiles || profileKind === "ref") && (
               <div className="ref-wavs-section">
                 <span className="ref-wavs-label">
-                  参照音源{isV4 ? "（任意）" : ""}
+                  参照音源{captionProfiles ? "（任意）" : ""}
                 </span>
-                {isV4 && (
+                {captionProfiles && (
                   <p className="hint ref-wavs-hint">
-                    複数ファイルを順に連結（v4）。推奨: 同一話者の短クリップ合計30秒前後（上限120秒・自動トリム）。長い単一ファイルは非推奨。
+                    {isV5
+                      ? "複数ファイルを順に連結（v5）。推奨: 同一話者の短クリップ合計30秒前後（上限120秒）。声色とは同時に使えません。"
+                      : "複数ファイルを順に連結（v4）。推奨: 同一話者の短クリップ合計30秒前後（上限120秒・自動トリム）。長い単一ファイルは非推奨。"}
                   </p>
                 )}
                 {profileRefWavs.map((wav, idx) => (
@@ -970,7 +987,7 @@ export function SpeakerView({ speakers, onSpeakersChanged, isV4, meanflow = fals
                     )}
                   </div>
                 ))}
-                {isV4 && (
+                {captionProfiles && (
                   <button type="button" className="ref-wav-add-btn" onClick={addRefWav}>
                     ＋ 音源を追加
                   </button>
@@ -979,9 +996,13 @@ export function SpeakerView({ speakers, onSpeakersChanged, isV4, meanflow = fals
             )}
 
             {/* キャプションフィールド（caption / v4共通） */}
-            {(isV4 || profileKind === "caption") && (
+            {(captionProfiles || profileKind === "caption") && (
               <label>
-                {isV4 ? "キャプション（任意）" : "キャプション（声のデザイン）"}
+                {isV5
+                  ? "声色（Voice caption）"
+                  : isV4
+                    ? "キャプション（任意）"
+                    : "キャプション（声のデザイン）"}
                 <textarea className="profile-caption" rows={3}
                   value={profileCaption}
                   onChange={(e) => setProfileCaption(e.target.value)}

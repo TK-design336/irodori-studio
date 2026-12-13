@@ -9,13 +9,14 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import type { SpeakerOptionMetaTone } from "../lib/speakerSort";
 
 export type SelectOption = {
   value: string;
   label: string;
   /** Colored parenthetical after the label (e.g. real name / gender / age). */
   meta?: string;
-  metaTone?: "realName" | "gender" | "age";
+  metaTone?: SpeakerOptionMetaTone;
 };
 
 type Props = {

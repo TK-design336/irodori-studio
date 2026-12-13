@@ -4,7 +4,7 @@ use crate::settings::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -146,12 +146,154 @@ pub fn cancel_train_job(train_state: &TrainState) -> Result<(), String> {
     Ok(())
 }
 
+fn train_resume_path() -> PathBuf {
+    crate::settings::settings_path()
+        .parent()
+        .map(|p| p.join("train_resume.json"))
+        .unwrap_or_else(|| PathBuf::from("train_resume.json"))
+}
+
+fn persist_resume_info(info: &TrainResumeInfo) {
+    let path = train_resume_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(info) {
+        let _ = std::fs::write(path, text + "\n");
+    }
+}
+
+fn load_persisted_resume_info() -> Option<TrainResumeInfo> {
+    let path = train_resume_path();
+    if !path.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let info: TrainResumeInfo = serde_json::from_str(&text).ok()?;
+    if info.job_dir.trim().is_empty() {
+        return None;
+    }
+    // Stale file after review completed.
+    if !info.paused_for_review {
+        return Some(info);
+    }
+    if pending_manual_review_dir(&info.job_dir, &info.review_mode).is_some() {
+        Some(info)
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
+fn speaker_from_job_dir_name(name: &str) -> String {
+    // "{speaker}_{YYYYMMDD}_{HHMMSS}"
+    let bytes = name.as_bytes();
+    if bytes.len() >= 16 {
+        let stamp = &name[name.len().saturating_sub(15)..];
+        if stamp.len() == 15
+            && stamp.as_bytes().get(8) == Some(&b'_')
+            && stamp[..8].chars().all(|c| c.is_ascii_digit())
+            && stamp[9..].chars().all(|c| c.is_ascii_digit())
+        {
+            let prefix = &name[..name.len() - 16];
+            if !prefix.is_empty() {
+                return prefix.to_string();
+            }
+        }
+    }
+    name.to_string()
+}
+
+/// Newest studio_jobs/* still waiting for manual slice review.
+pub fn discover_pending_review_resume(irodori_root: &str) -> Option<TrainResumeInfo> {
+    let jobs = PathBuf::from(irodori_root.trim()).join("data").join("studio_jobs");
+    let entries = std::fs::read_dir(&jobs).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let jd = path.to_string_lossy().into_owned();
+        if pending_manual_review_dir(&jd, "manual").is_none() {
+            continue;
+        }
+        let ready = path.join("slice_review").join("ready.json");
+        let modified = std::fs::metadata(&ready)
+            .and_then(|m| m.modified())
+            .or_else(|_| std::fs::metadata(&path).and_then(|m| m.modified()))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        match &best {
+            Some((t, _)) if *t >= modified => {}
+            _ => best = Some((modified, path)),
+        }
+    }
+    let (_t, path) = best?;
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let speaker = speaker_from_job_dir_name(&name);
+    let vocals = path.join("vocals");
+    let sliced = path.join("sliced");
+    let vocal_separate = path.join(".done_separate_vocals").is_file() || vocals.is_dir();
+    let input_dir = if vocals.is_dir() {
+        vocals
+    } else if sliced.is_dir() {
+        sliced
+    } else {
+        path.clone()
+    };
+    Some(TrainResumeInfo {
+        input_dir: input_dir.to_string_lossy().into_owned(),
+        speaker_name: speaker,
+        input_mode: "raw".into(),
+        job_dir: path.to_string_lossy().into_owned(),
+        speed: 1.0,
+        vocal_separate,
+        vocal_model: default_vocal_model(),
+        review_mode: "manual".into(),
+        slice_method: "silero".into(),
+        paused_for_review: true,
+    })
+}
+
 pub fn get_resume_info(train_state: &TrainState) -> Option<TrainResumeInfo> {
-    train_state.resume.lock().clone()
+    {
+        let guard = train_state.resume.lock();
+        if let Some(info) = guard.clone().filter(|r| !r.job_dir.trim().is_empty()) {
+            return Some(info);
+        }
+    }
+    if let Some(info) = load_persisted_resume_info() {
+        *train_state.resume.lock() = Some(info.clone());
+        return Some(info);
+    }
+    None
+}
+
+/// Memory → disk → scan studio_jobs for a review-paused job.
+pub fn get_resume_info_or_discover(
+    train_state: &TrainState,
+    irodori_root: &str,
+) -> Option<TrainResumeInfo> {
+    if let Some(info) = get_resume_info(train_state) {
+        return Some(info);
+    }
+    let info = discover_pending_review_resume(irodori_root)?;
+    *train_state.resume.lock() = Some(info.clone());
+    persist_resume_info(&info);
+    Some(info)
+}
+
+pub fn set_resume_info(train_state: &TrainState, info: TrainResumeInfo) {
+    persist_resume_info(&info);
+    *train_state.resume.lock() = Some(info);
 }
 
 pub fn clear_resume_info(train_state: &TrainState) {
     *train_state.resume.lock() = None;
+    let _ = std::fs::remove_file(train_resume_path());
 }
 
 /// Line iterator that never drops a line on invalid UTF-8.
@@ -299,7 +441,7 @@ pub fn start_train_job(
     settings: AppSettings,
     input_dir: String,
     speaker_name: String,
-    // "raw" = convert+slice from media; "sliced" = pre-sliced wav/audio folder.
+    // "raw" | "sliced" | "reuse" (past studio_jobs → new embedding on current engine).
     input_mode: String,
     speed: f64,
     vocal_separate: bool,
@@ -307,6 +449,7 @@ pub fn start_train_job(
     job_dir: Option<String>,
     review_mode: Option<String>,
     slice_method: Option<String>,
+    reuse_from_job: Option<String>,
     train_state: Arc<TrainState>,
 ) -> Result<(), String> {
     if train_state.running.swap(true, Ordering::SeqCst) {
@@ -328,12 +471,22 @@ pub fn start_train_job(
         return Err(format!("pipeline not found: {}", pipeline.display()));
     }
 
-    let mode = if input_mode.eq_ignore_ascii_case("sliced") {
+    let is_reuse = input_mode.eq_ignore_ascii_case("reuse");
+    let mode = if is_reuse || input_mode.eq_ignore_ascii_case("sliced") {
         "sliced"
     } else {
         "raw"
     };
-    let speed = if speed.is_finite() {
+    let reuse_from_job = reuse_from_job
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    if is_reuse && reuse_from_job.is_none() {
+        train_state.running.store(false, Ordering::SeqCst);
+        return Err("過去ジョブのフォルダを指定してください".into());
+    }
+    let speed = if is_reuse {
+        1.0
+    } else if speed.is_finite() {
         speed.clamp(0.5, 2.0)
     } else {
         1.0
@@ -346,11 +499,15 @@ pub fn start_train_job(
     } else {
         vocal_model
     };
-    let review_mode = crate::settings::normalize_slice_review_mode(
-        review_mode
-            .as_deref()
-            .unwrap_or(settings.slice_review.mode.as_str()),
-    );
+    let review_mode = if is_reuse {
+        "skip".to_string()
+    } else {
+        crate::settings::normalize_slice_review_mode(
+            review_mode
+                .as_deref()
+                .unwrap_or(settings.slice_review.mode.as_str()),
+        )
+    };
     let slice_method = if mode == "sliced" {
         "silence".to_string()
     } else {
@@ -358,21 +515,25 @@ pub fn start_train_job(
     };
 
     // Seed resume info (job_dir filled when JOB_DIR= is printed, or from arg).
-    {
-        let mut resume = train_state.resume.lock();
-        *resume = Some(TrainResumeInfo {
+    set_resume_info(
+        &train_state,
+        TrainResumeInfo {
             input_dir: input_dir.clone(),
             speaker_name: speaker_name.clone(),
-            input_mode: mode.to_string(),
+            input_mode: if is_reuse {
+                "reuse".into()
+            } else {
+                mode.to_string()
+            },
             job_dir: job_dir.clone().unwrap_or_default(),
             speed,
-            vocal_separate,
+            vocal_separate: if is_reuse { false } else { vocal_separate },
             vocal_model: vocal_model.clone(),
             review_mode: review_mode.clone(),
             slice_method: slice_method.clone(),
             paused_for_review: false,
-        });
-    }
+        },
+    );
 
     std::thread::spawn(move || {
         let result = (|| -> Result<(Option<String>, bool, Option<String>), String> {
@@ -403,7 +564,9 @@ pub fn start_train_job(
                 crate::python_env::ensure_silero_vad(&python)?;
             }
             // Slice review / Auto Fix deps (best-effort).
-            if review_mode != "skip" || settings.slice_review.auto_fix.enabled {
+            if !is_reuse
+                && (review_mode != "skip" || settings.slice_review.auto_fix.enabled)
+            {
                 crate::python_env::ensure_packages_best_effort(
                     &python,
                     "import numpy, scipy, librosa, soundfile, pyloudnorm",
@@ -438,6 +601,7 @@ pub fn start_train_job(
                 let aspects = &review.aspects;
                 let th = &review.thresholds;
                 let af = &review.auto_fix;
+                let autofix_enabled = if is_reuse { false } else { af.enabled };
                 let cfg = serde_json::json!({
                     "aspects": {
                         "A": aspects.a, "B": aspects.b, "C": aspects.c, "D": aspects.d,
@@ -456,7 +620,7 @@ pub fn start_train_job(
                         "keepMax": review.auto_keep_max,
                     },
                     "autoFix": {
-                        "enabled": af.enabled,
+                        "enabled": autofix_enabled,
                         "reverb": af.reverb,
                         "muffle": af.muffle,
                         "enhance": af.enhance,
@@ -514,10 +678,14 @@ pub fn start_train_job(
                 .env("PYTHONUTF8", "1")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            if vocal_separate {
+            if vocal_separate && !is_reuse {
                 cmd.arg("--vocal-separate");
             }
             apply_ffmpeg_env(&mut cmd, &settings);
+
+            if let Some(ref src) = reuse_from_job {
+                cmd.arg("--reuse-from-job").arg(src);
+            }
 
             if let Some(ref jd) = job_dir {
                 if !jd.trim().is_empty() {
@@ -569,6 +737,7 @@ pub fn start_train_job(
                         if let Some(info) = resume_state.resume.lock().as_mut() {
                             info.job_dir = jd;
                             info.paused_for_review = true;
+                            persist_resume_info(info);
                         }
                     }
                     if let Some(rest) = line
@@ -577,6 +746,7 @@ pub fn start_train_job(
                     {
                         if let Some(info) = resume_state.resume.lock().as_mut() {
                             info.job_dir = rest.to_string();
+                            persist_resume_info(info);
                         }
                     }
                     if let Some((step, total, name)) = parse_step_line(&line) {
@@ -618,6 +788,7 @@ pub fn start_train_job(
                         if let Some(info) = resume_err.resume.lock().as_mut() {
                             info.job_dir = jd;
                             info.paused_for_review = true;
+                            persist_resume_info(info);
                         }
                     }
                     let _ = app_err.emit(
@@ -650,6 +821,7 @@ pub fn start_train_job(
                         if let Some(cur) = train_state.resume.lock().as_mut() {
                             cur.job_dir = jd.clone();
                             cur.paused_for_review = true;
+                            persist_resume_info(cur);
                         }
                         review_job = Some(jd);
                     }
@@ -707,7 +879,7 @@ pub fn start_train_job(
                     );
                 } else {
                     // Successful finish — clear resume checkpoint.
-                    *train_state.resume.lock() = None;
+                    clear_resume_info(&train_state);
                     let _ = app.emit(
                         "train-done",
                         TrainDoneEvent {
@@ -1042,6 +1214,7 @@ fn run_python_script(
 }
 
 /// Apply Auto Fix from SliceReviewView, then recompute metrics.
+/// Preserves `slice_review/exclusions.json` (flags / exclusions) across the run.
 pub fn run_slice_autofix(
     job_dir: &str,
     settings: &AppSettings,
@@ -1055,14 +1228,21 @@ pub fn run_slice_autofix(
     })?;
     crate::python_env::ensure_packages_best_effort(
         &python,
-        "import numpy, scipy, soundfile",
-        &["numpy", "scipy", "soundfile"],
+        "import numpy, scipy, librosa, soundfile, pyloudnorm",
+        &["numpy", "scipy", "librosa", "soundfile", "pyloudnorm"],
     );
     let py_dir = crate::settings::studio_python_dir()?;
     let sliced = materialize_job_sliced(&root)?;
     let backup = root.join("sliced_pre_autofix");
     let review_dir = root.join("slice_review");
     std::fs::create_dir_all(&review_dir).map_err(|e| e.to_string())?;
+    let excl_path = review_dir.join("exclusions.json");
+    let excl_snap = review_dir.join("exclusions.pre_autofix_snap.json");
+    if excl_path.is_file() {
+        std::fs::copy(&excl_path, &excl_snap).map_err(|e| {
+            format!("フラグ保存の退避に失敗: {} ({e})", excl_path.display())
+        })?;
+    }
     let log_path = review_dir.join("autofix_log.json");
     let cfg = write_review_cfg(settings)?;
     let autofix_py = py_dir.join("preprocess_autofix.py");
@@ -1070,37 +1250,46 @@ pub fn run_slice_autofix(
     let backup_s = backup.display().to_string();
     let log_s = log_path.display().to_string();
     let cfg_s = cfg.display().to_string();
-    run_python_script(
-        &python,
-        &autofix_py,
-        &[
-            "--sliced-dir",
-            &sliced_s,
-            "--backup-dir",
-            &backup_s,
-            "--out-log",
-            &log_s,
-            "--config-json",
-            &cfg_s,
-        ],
-        settings.irodori_root(),
-    )?;
-    let metrics_py = py_dir.join("slice_review_metrics.py");
-    let review_s = review_dir.display().to_string();
-    run_python_script(
-        &python,
-        &metrics_py,
-        &[
-            "--sliced-dir",
-            &sliced_s,
-            "--out-dir",
-            &review_s,
-            "--config-json",
-            &cfg_s,
-            "--force",
-        ],
-        settings.irodori_root(),
-    )?;
+    let py_result = (|| -> Result<(), String> {
+        run_python_script(
+            &python,
+            &autofix_py,
+            &[
+                "--sliced-dir",
+                &sliced_s,
+                "--backup-dir",
+                &backup_s,
+                "--out-log",
+                &log_s,
+                "--config-json",
+                &cfg_s,
+            ],
+            settings.irodori_root(),
+        )?;
+        let metrics_py = py_dir.join("slice_review_metrics.py");
+        let review_s = review_dir.display().to_string();
+        run_python_script(
+            &python,
+            &metrics_py,
+            &[
+                "--sliced-dir",
+                &sliced_s,
+                "--out-dir",
+                &review_s,
+                "--config-json",
+                &cfg_s,
+                "--force",
+            ],
+            settings.irodori_root(),
+        )?;
+        Ok(())
+    })();
+    // Always restore flags even if Python failed mid-way.
+    if excl_snap.is_file() {
+        let _ = std::fs::copy(&excl_snap, &excl_path);
+        let _ = std::fs::remove_file(&excl_snap);
+    }
+    py_result?;
     let _ = std::fs::write(root.join(".done_autofix"), b"");
     load_slice_autofix_log(job_dir)
 }
@@ -1235,5 +1424,161 @@ pub fn complete_slice_review(job_dir: &str) -> Result<u64, String> {
     let _ = std::fs::remove_file(root.join(".done_dataset"));
     let _ = std::fs::remove_file(root.join(".done_prepare_manifest"));
     Ok(reverted)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainReuseJobInfo {
+    pub job_dir: String,
+    pub speaker_name: String,
+    pub sliced_dir: String,
+    /// job_sliced | source_paths | override | none
+    pub sliced_from: String,
+    pub sliced_dir_usable: bool,
+    pub has_exclusions: bool,
+}
+
+fn dir_has_wavs(path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path()
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+    })
+}
+
+fn source_paths_string(root: &Path, key: &str) -> Option<String> {
+    let path = root.join("source_paths.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn merge_source_paths_file(root: &Path, patch: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let path = root.join("source_paths.json");
+    let mut data: serde_json::Map<String, serde_json::Value> = if path.is_file() {
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).unwrap_or_else(|_| serde_json::Map::new())
+    } else {
+        serde_json::Map::new()
+    };
+    for (k, v) in patch {
+        data.insert(k.clone(), v.clone());
+    }
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&serde_json::Value::Object(data))
+            .map_err(|e| e.to_string())?
+            + "\n",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn inspect_train_reuse_job(
+    job_dir: &str,
+    sliced_override: Option<&str>,
+) -> Result<TrainReuseJobInfo, String> {
+    let root = PathBuf::from(job_dir.trim());
+    if !root.is_dir() {
+        return Err("ジョブフォルダが見つかりません".into());
+    }
+    let job_dir_s = root.to_string_lossy().into_owned();
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let speaker = source_paths_string(&root, "speakerName")
+        .unwrap_or_else(|| speaker_from_job_dir_name(&name));
+    let exclusions = root.join("slice_review").join("exclusions.json");
+    let has_exclusions = exclusions.is_file();
+
+    if let Some(ov) = sliced_override.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(ov.trim());
+        let usable = dir_has_wavs(&p);
+        return Ok(TrainReuseJobInfo {
+            job_dir: job_dir_s,
+            speaker_name: speaker,
+            sliced_dir: ov.trim().to_string(),
+            sliced_from: if usable {
+                "override".into()
+            } else {
+                "none".into()
+            },
+            sliced_dir_usable: usable,
+            has_exclusions,
+        });
+    }
+
+    let job_sliced = root.join("sliced");
+    if dir_has_wavs(&job_sliced) {
+        return Ok(TrainReuseJobInfo {
+            job_dir: job_dir_s,
+            speaker_name: speaker,
+            sliced_dir: job_sliced.to_string_lossy().into_owned(),
+            sliced_from: "job_sliced".into(),
+            sliced_dir_usable: true,
+            has_exclusions,
+        });
+    }
+
+    if let Some(mem) = source_paths_string(&root, "slicedDir") {
+        let p = PathBuf::from(&mem);
+        if dir_has_wavs(&p) {
+            return Ok(TrainReuseJobInfo {
+                job_dir: job_dir_s,
+                speaker_name: speaker,
+                sliced_dir: mem,
+                sliced_from: "source_paths".into(),
+                sliced_dir_usable: true,
+                has_exclusions,
+            });
+        }
+        return Ok(TrainReuseJobInfo {
+            job_dir: job_dir_s,
+            speaker_name: speaker,
+            sliced_dir: mem,
+            sliced_from: "source_paths".into(),
+            sliced_dir_usable: false,
+            has_exclusions,
+        });
+    }
+
+    Ok(TrainReuseJobInfo {
+        job_dir: job_dir_s,
+        speaker_name: speaker,
+        sliced_dir: String::new(),
+        sliced_from: "none".into(),
+        sliced_dir_usable: false,
+        has_exclusions,
+    })
+}
+
+pub fn patch_train_job_source_paths(
+    job_dir: &str,
+    sliced_dir: &str,
+    speaker_name: Option<&str>,
+) -> Result<(), String> {
+    let root = PathBuf::from(job_dir.trim());
+    if !root.is_dir() {
+        return Err("ジョブフォルダが見つかりません".into());
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "slicedDir".into(),
+        serde_json::Value::String(sliced_dir.trim().to_string()),
+    );
+    if let Some(sp) = speaker_name.filter(|s| !s.trim().is_empty()) {
+        patch.insert(
+            "speakerName".into(),
+            serde_json::Value::String(sp.trim().to_string()),
+        );
+    }
+    merge_source_paths_file(&root, &patch)
 }
 

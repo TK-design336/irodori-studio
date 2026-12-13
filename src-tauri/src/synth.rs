@@ -80,10 +80,12 @@ fn synthesize_chunks_inner(
     let dest_str = dest_wav.display().to_string();
     let num_steps = http_default_steps(settings, worker)?;
 
+    let is_v5 = settings.is_v5();
     if chunks.len() == 1 {
         let chunk_path = work_dir.join("0000.wav");
         let chunk_str = chunk_path.display().to_string();
-        let args = args_for_speaker(&chunks[0], speaker, chunk_str, num_steps)?;
+        let args =
+            args_for_speaker_with_version(&chunks[0], speaker, chunk_str, num_steps, is_v5)?;
         synthesize_with_worker(settings, worker, args)?;
         let vol_ok = (opts.volume - 1.0).abs() < 0.001;
         let spd_ok = (opts.speed - 1.0).abs() < 0.001;
@@ -109,7 +111,8 @@ fn synthesize_chunks_inner(
     for (i, chunk) in chunks.iter().enumerate() {
         let chunk_path = work_dir.join(format!("{i:04}.wav"));
         let chunk_str = chunk_path.display().to_string();
-        let args = args_for_speaker(chunk, speaker, chunk_str, num_steps)?;
+        let args =
+            args_for_speaker_with_version(chunk, speaker, chunk_str, num_steps, is_v5)?;
         synthesize_with_worker(settings, worker, args)?;
         seg_paths.push(chunk_path.display().to_string());
     }
@@ -177,6 +180,12 @@ pub struct SynthesizeArgs {
     pub ref_wavs: Option<Vec<String>>,
     #[serde(default)]
     pub caption: Option<String>,
+    /// v5: voice caption (mutually exclusive with ref / embed).
+    #[serde(default)]
+    pub voice_caption: Option<String>,
+    /// v5: style / delivery caption.
+    #[serde(default)]
+    pub style_caption: Option<String>,
     #[serde(default)]
     pub no_ref: Option<bool>,
     pub output_wav: String,
@@ -195,6 +204,12 @@ pub struct SynthesizeArgs {
     #[serde(default)]
     pub cfg_scale_caption: Option<f64>,
     pub cfg_scale_speaker: f64,
+    #[serde(default)]
+    pub cfg_scale_voice: Option<f64>,
+    #[serde(default)]
+    pub cfg_scale_style: Option<f64>,
+    #[serde(default)]
+    pub cfg_scale_tag: Option<f64>,
 }
 
 /// Default sampling used by the HTTP API. Step count follows the loaded model.
@@ -206,8 +221,8 @@ pub fn default_http_sampling(num_steps: u32) -> (u32, f64, String, f64, String, 
         -1.0,               // sway_coeff
         "independent".into(), // cfg_guidance_mode
         3.0,                // cfg_scale_text
-        3.0,                // cfg_scale_caption
-        5.0,                // cfg_scale_speaker
+        3.0,                // cfg_scale_caption / voice
+        5.0,                // cfg_scale_speaker / style
     )
 }
 
@@ -235,6 +250,16 @@ pub fn args_for_speaker(
     output_wav: String,
     num_steps: u32,
 ) -> Result<SynthesizeArgs, String> {
+    args_for_speaker_with_version(text, speaker, output_wav, num_steps, false)
+}
+
+pub fn args_for_speaker_with_version(
+    text: &str,
+    speaker: &SpeakerInfo,
+    output_wav: String,
+    num_steps: u32,
+    is_v5: bool,
+) -> Result<SynthesizeArgs, String> {
     let (
         num_steps,
         duration_scale,
@@ -252,6 +277,8 @@ pub fn args_for_speaker(
         ref_wav: None,
         ref_wavs: None,
         caption: None,
+        voice_caption: None,
+        style_caption: None,
         no_ref: None,
         output_wav,
         output_wavs: None,
@@ -266,6 +293,9 @@ pub fn args_for_speaker(
         cfg_scale_text,
         cfg_scale_caption: Some(cfg_scale_caption),
         cfg_scale_speaker,
+        cfg_scale_voice: Some(3.0),
+        cfg_scale_style: Some(5.0),
+        cfg_scale_tag: Some(5.0),
     };
 
     match speaker.kind.as_str() {
@@ -291,7 +321,11 @@ pub fn args_for_speaker(
             args.ref_wavs = wavs;
             if let Some(cap) = speaker.caption.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
             {
-                args.caption = Some(cap.to_string());
+                if is_v5 {
+                    args.style_caption = Some(cap.to_string());
+                } else {
+                    args.caption = Some(cap.to_string());
+                }
             }
         }
         "caption" => {
@@ -303,8 +337,12 @@ pub fn args_for_speaker(
                 .ok_or_else(|| {
                     format!("キャプション話者「{}」に caption がありません", speaker.name)
                 })?;
-            args.caption = Some(cap);
-            args.no_ref = Some(true);
+            if is_v5 {
+                args.voice_caption = Some(cap);
+            } else {
+                args.caption = Some(cap);
+                args.no_ref = Some(true);
+            }
         }
         _ => {
             // trained / blend
@@ -315,7 +353,11 @@ pub fn args_for_speaker(
             args.ref_embed = Some(embed.to_string());
             if let Some(cap) = speaker.caption.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
             {
-                args.caption = Some(cap.to_string());
+                if is_v5 {
+                    args.style_caption = Some(cap.to_string());
+                } else {
+                    args.caption = Some(cap.to_string());
+                }
             }
         }
     }
@@ -395,14 +437,38 @@ pub fn synthesize_with_worker(
         .as_ref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let voice_caption = args
+        .voice_caption
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let style_caption = args
+        .style_caption
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_v5 = settings.is_v5();
 
     let has_ref = ref_embed.is_some()
         || ref_wav.is_some()
         || ref_wavs.is_some()
         || ref_latents.is_some();
-    let no_ref = args.no_ref.unwrap_or(false) || (caption.is_some() && !has_ref);
+    let no_ref = if is_v5 {
+        voice_caption.is_some() && !has_ref
+    } else {
+        args.no_ref.unwrap_or(false) || (caption.is_some() && !has_ref)
+    };
 
-    if !has_ref && !no_ref {
+    if is_v5 {
+        if voice_caption.is_some() && has_ref {
+            return Err("v5 では声色と参照・埋め込みは同時に指定できません".into());
+        }
+        if !has_ref && voice_caption.is_none() {
+            return Err(
+                "話者の埋め込み・参照音源・声色のいずれかを指定してください".into(),
+            );
+        }
+    } else if !has_ref && !no_ref {
         return Err(
             "話者の埋め込み・参照音源・キャプションのいずれかを指定してください".into(),
         );
@@ -418,27 +484,51 @@ pub fn synthesize_with_worker(
         "sway_coeff": args.sway_coeff,
         "cfg_guidance_mode": args.cfg_guidance_mode,
         "cfg_scale_text": args.cfg_scale_text,
-        "cfg_scale_caption": args.cfg_scale_caption.unwrap_or(3.0),
         "cfg_scale_speaker": args.cfg_scale_speaker,
-        "no_ref": no_ref,
         "context_kv_cache": true,
     });
-    if let Some(ref embed) = ref_embed {
-        payload["ref_embed"] = json!(embed);
-    }
-    if let Some(ref lats) = ref_latents {
-        if lats.len() == 1 {
-            payload["ref_latent"] = json!(lats[0]);
+    if is_v5 {
+        payload["cfg_scale_voice"] = json!(args.cfg_scale_voice.unwrap_or(3.0));
+        payload["cfg_scale_style"] = json!(args.cfg_scale_style.unwrap_or(5.0));
+        payload["cfg_scale_tag"] = json!(args.cfg_scale_tag.unwrap_or(5.0));
+        if let Some(ref voice) = voice_caption {
+            payload["voice_caption"] = json!(voice);
+        } else if let Some(ref embed) = ref_embed {
+            payload["ref_embed"] = json!(embed);
+        } else if let Some(ref lats) = ref_latents {
+            if lats.len() == 1 {
+                payload["ref_latent"] = json!(lats[0]);
+            }
+            payload["ref_latents"] = json!(lats);
+        } else if let Some(ref wavs) = ref_wavs {
+            payload["ref_wavs"] = json!(wavs);
+            payload["ref_wav"] = json!(wavs[0]);
+        } else if let Some(ref wav) = ref_wav {
+            payload["ref_wav"] = json!(wav);
         }
-        payload["ref_latents"] = json!(lats);
-    } else if let Some(ref wavs) = ref_wavs {
-        payload["ref_wavs"] = json!(wavs);
-        payload["ref_wav"] = json!(wavs[0]);
-    } else if let Some(ref wav) = ref_wav {
-        payload["ref_wav"] = json!(wav);
-    }
-    if let Some(ref cap) = caption {
-        payload["caption"] = json!(cap);
+        if let Some(ref style) = style_caption {
+            payload["style_caption"] = json!(style);
+        }
+    } else {
+        payload["cfg_scale_caption"] = json!(args.cfg_scale_caption.unwrap_or(3.0));
+        payload["no_ref"] = json!(no_ref);
+        if let Some(ref embed) = ref_embed {
+            payload["ref_embed"] = json!(embed);
+        }
+        if let Some(ref lats) = ref_latents {
+            if lats.len() == 1 {
+                payload["ref_latent"] = json!(lats[0]);
+            }
+            payload["ref_latents"] = json!(lats);
+        } else if let Some(ref wavs) = ref_wavs {
+            payload["ref_wavs"] = json!(wavs);
+            payload["ref_wav"] = json!(wavs[0]);
+        } else if let Some(ref wav) = ref_wav {
+            payload["ref_wav"] = json!(wav);
+        }
+        if let Some(ref cap) = caption {
+            payload["caption"] = json!(cap);
+        }
     }
     if let Some(seed) = args.seed {
         payload["seed"] = json!(seed);

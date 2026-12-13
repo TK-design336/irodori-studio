@@ -1,6 +1,6 @@
 import type { AppliedReading } from "./lib/annotations";
 
-export type IrodoriVersion = "v3" | "v4";
+export type IrodoriVersion = "v3" | "v4" | "v5";
 
 export type VersionPathSettings = {
   irodoriRoot: string;
@@ -162,6 +162,7 @@ export type AppSettings = {
   checkpointV4Mf?: string;
   pathsV3: VersionPathSettings;
   pathsV4: VersionPathSettings;
+  pathsV5: VersionPathSettings;
   modelPrecision: string;
   codecPrecision: string;
   modelDevice: string;
@@ -271,14 +272,27 @@ export function generateCompactLinesOf(settings: AppSettings): boolean {
   return settings.generateCompactLines !== false;
 }
 
+export function normalizeIrodoriVersion(
+  v: string | undefined | null,
+): IrodoriVersion {
+  if (v === "v5") return "v5";
+  if (v === "v4") return "v4";
+  return "v3";
+}
+
 export function activePaths(settings: AppSettings): VersionPathSettings {
-  return settings.irodoriVersion === "v4"
-    ? settings.pathsV4
-    : settings.pathsV3;
+  const ver = normalizeIrodoriVersion(settings.irodoriVersion);
+  if (ver === "v5") return settings.pathsV5;
+  if (ver === "v4") return settings.pathsV4;
+  return settings.pathsV3;
 }
 
 export function isIrodoriV4(settings: AppSettings): boolean {
-  return settings.irodoriVersion === "v4";
+  return normalizeIrodoriVersion(settings.irodoriVersion) === "v4";
+}
+
+export function isIrodoriV5(settings: AppSettings): boolean {
+  return normalizeIrodoriVersion(settings.irodoriVersion) === "v5";
 }
 
 export function v4ModelOf(settings: AppSettings): V4Model {
@@ -347,7 +361,13 @@ export function speakerConditionKey(
 ): string {
   const sp = speakers.find((s) => s.embedPath === speakerId);
   if (!sp) return speakerId;
-  if (sp.kind === "ref") return `ref\0${sp.embedPath}\0${sp.refWav ?? ""}`;
+  if (sp.kind === "ref") {
+    const wavs =
+      sp.refWavs?.filter(Boolean).length
+        ? sp.refWavs.filter(Boolean)
+        : [sp.refWav ?? ""];
+    return `ref\0${sp.embedPath}\0${wavs.join("\n")}`;
+  }
   if (sp.kind === "caption")
     return `caption\0${sp.embedPath}\0${sp.caption ?? ""}`;
   return sp.embedPath;
@@ -376,6 +396,12 @@ export type SamplingParams = {
   cfgGuidanceMode: string;
   cfgScaleText: number;
   cfgScaleSpeaker: number;
+  /** v5: voice caption CFG (default 3). */
+  cfgScaleVoice?: number;
+  /** v5: style caption CFG (default 5). */
+  cfgScaleStyle?: number;
+  /** v5: inline tag CFG (default 5). */
+  cfgScaleTag?: number;
 };
 
 export function multiGenerateModeOf(
@@ -412,6 +438,8 @@ export type LineVariant = {
   generatedSpeakerEmbedPath?: string | null;
   generatedCaption?: string | null;
   generatedCfgScaleCaption?: number | null;
+  generatedVoiceCaption?: string | null;
+  generatedStyleCaption?: string | null;
   generatedSampling?: SamplingParams | null;
   /** Per-clip trim (in/out). Pad / fade stay on the line. */
   clipEdit?: ClipEdit | null;
@@ -441,6 +469,14 @@ export type ProjectLine = {
   cfgScaleCaption?: number | null;
   /** Snapshot of cfgScaleCaption used for the current wavPath */
   generatedCfgScaleCaption?: number | null;
+  /** v5: voice caption override for caption speakers. */
+  voiceCaption?: string | null;
+  /** Snapshot of voice caption used for the current wavPath */
+  generatedVoiceCaption?: string | null;
+  /** v5: style caption (delivery). */
+  styleCaption?: string | null;
+  /** Snapshot of style caption used for the current wavPath */
+  generatedStyleCaption?: string | null;
   volume: number;
   speed: number;
   /** Pitch shift in semitones. Missing or 0 = unchanged. Duration stays the same. */
@@ -449,6 +485,8 @@ export type ProjectLine = {
   audioFx?: AudioFx;
   /** Pad / fade between clips on concat / playback. Trim is per-variant. */
   clipEdit?: ClipEdit | null;
+  /** Excluded from sequential (batch) playback; row is greyed out. */
+  muted?: boolean;
 };
 
 /** Line post-FX amounts in 0..1 (0 = bypass). Keep in sync with Rust `AudioFx`. */
@@ -572,22 +610,32 @@ export function samplingEqual(
  * Compare sampling for dirty-check.
  * Seed and candidate count do not invalidate existing WAVs.
  */
+function samplingFingerprintIgnoringSeed(s: SamplingParams) {
+  return {
+    numSteps: s.numSteps,
+    seconds: s.seconds ?? null,
+    durationScale: s.durationScale,
+    tScheduleMode: s.tScheduleMode,
+    swayCoeff: s.swayCoeff,
+    cfgGuidanceMode: s.cfgGuidanceMode,
+    cfgScaleText: s.cfgScaleText,
+    cfgScaleSpeaker: s.cfgScaleSpeaker,
+    cfgScaleVoice: samplingCfgScaleVoice(s),
+    cfgScaleStyle: samplingCfgScaleStyle(s),
+    cfgScaleTag: samplingCfgScaleTag(s),
+  };
+}
+
 export function samplingEqualIgnoringSeed(
   a: SamplingParams | null | undefined,
   b: SamplingParams | null | undefined,
 ): boolean {
   if (a == null && b == null) return true;
   if (a == null || b == null) return false;
-  const strip = (s: SamplingParams) => {
-    const {
-      seed: _seed,
-      numCandidates: _n,
-      multiGenerateMode: _m,
-      ...rest
-    } = s;
-    return rest;
-  };
-  return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
+  return (
+    JSON.stringify(samplingFingerprintIgnoringSeed(a)) ===
+    JSON.stringify(samplingFingerprintIgnoringSeed(b))
+  );
 }
 
 export function normalizeLineVariants(line: ProjectLine): LineVariant[] {
@@ -632,6 +680,8 @@ function variantHasOwnGeneration(v: LineVariant): boolean {
     v.generatedSpeakerEmbedPath !== undefined ||
     v.generatedCaption !== undefined ||
     v.generatedCfgScaleCaption !== undefined ||
+    v.generatedVoiceCaption !== undefined ||
+    v.generatedStyleCaption !== undefined ||
     v.generatedSampling !== undefined
   );
 }
@@ -647,6 +697,8 @@ export function inheritLineGeneration(
     generatedSpeakerEmbedPath: line.generatedSpeakerEmbedPath,
     generatedCaption: line.generatedCaption,
     generatedCfgScaleCaption: line.generatedCfgScaleCaption,
+    generatedVoiceCaption: line.generatedVoiceCaption,
+    generatedStyleCaption: line.generatedStyleCaption,
     generatedSampling: line.generatedSampling
       ? { ...line.generatedSampling }
       : line.generatedSampling,
@@ -689,6 +741,9 @@ export function newVariantId(): string {
 }
 
 export const DEFAULT_CFG_SCALE_CAPTION = 0.75;
+export const DEFAULT_CFG_SCALE_VOICE = 3.0;
+export const DEFAULT_CFG_SCALE_STYLE = 5.0;
+export const DEFAULT_CFG_SCALE_TAG = 5.0;
 
 export function lineCfgScaleCaption(line: {
   cfgScaleCaption?: number | null;
@@ -699,11 +754,32 @@ export function lineCfgScaleCaption(line: {
     : DEFAULT_CFG_SCALE_CAPTION;
 }
 
+export function samplingCfgScaleVoice(s: SamplingParams | null | undefined): number {
+  const v = s?.cfgScaleVoice;
+  return typeof v === "number" && Number.isFinite(v) ? v : DEFAULT_CFG_SCALE_VOICE;
+}
+
+export function samplingCfgScaleStyle(s: SamplingParams | null | undefined): number {
+  const v = s?.cfgScaleStyle;
+  return typeof v === "number" && Number.isFinite(v) ? v : DEFAULT_CFG_SCALE_STYLE;
+}
+
+export function samplingCfgScaleTag(s: SamplingParams | null | undefined): number {
+  const v = s?.cfgScaleTag;
+  return typeof v === "number" && Number.isFinite(v) ? v : DEFAULT_CFG_SCALE_TAG;
+}
+
 export type Project = {
   name: string;
   createdAt: string;
   lines: ProjectLine[];
   defaultSampling: SamplingParams;
+};
+
+/** One row from list_projects_cmd (name + project.json mtime). */
+export type ProjectListEntry = {
+  name: string;
+  updatedAtMs: number;
 };
 
 export const defaultSampling = (meanflow = false): SamplingParams => ({
@@ -718,7 +794,33 @@ export const defaultSampling = (meanflow = false): SamplingParams => ({
   cfgGuidanceMode: "independent",
   cfgScaleText: 3.0,
   cfgScaleSpeaker: 5.0,
+  cfgScaleVoice: DEFAULT_CFG_SCALE_VOICE,
+  cfgScaleStyle: DEFAULT_CFG_SCALE_STYLE,
+  cfgScaleTag: DEFAULT_CFG_SCALE_TAG,
 });
+
+/** Below this, RF (non-MeanFlow) is likely to sound unnatural. */
+export const RF_LOW_STEPS_WARN = 20;
+
+export function isRfLowSteps(numSteps: number, meanflow: boolean): boolean {
+  return !meanflow && numSteps < RF_LOW_STEPS_WARN;
+}
+
+/**
+ * When switching MF ↔ RF, move steps that still match the previous model
+ * default onto the new default (e.g. leftover 4 → 40).
+ */
+export function adaptSamplingStepsForModelSwitch(
+  sampling: SamplingParams,
+  fromMeanflow: boolean,
+  toMeanflow: boolean,
+): SamplingParams {
+  if (fromMeanflow === toMeanflow) return sampling;
+  const fromDefault = defaultSampling(fromMeanflow).numSteps;
+  const toDefault = defaultSampling(toMeanflow).numSteps;
+  if (sampling.numSteps !== fromDefault) return sampling;
+  return { ...sampling, numSteps: toDefault };
+}
 
 export function newLineId(): string {
   return crypto.randomUUID();

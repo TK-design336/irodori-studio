@@ -85,6 +85,72 @@ def is_done(job_dir: Path, key: str) -> bool:
     return (job_dir / f".done_{key}").is_file()
 
 
+SOURCE_PATHS_FILE = "source_paths.json"
+
+
+def load_source_paths(job_dir: Path) -> dict:
+    path = job_dir / SOURCE_PATHS_FILE
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def merge_source_paths(job_dir: Path, **fields: str) -> None:
+    """Merge known path fields into {job}/source_paths.json (keep existing keys)."""
+    data = load_source_paths(job_dir)
+    for key, value in fields.items():
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            data[key] = text
+    path = job_dir / SOURCE_PATHS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def dir_has_wavs(folder: Path) -> bool:
+    return folder.is_dir() and any(folder.glob("*.wav"))
+
+
+def import_reuse_exclusions(source_job: Path, job_dir: Path) -> None:
+    review_dir = job_dir / "slice_review"
+    review_dir.mkdir(parents=True, exist_ok=True)
+    dst = review_dir / "exclusions.json"
+    src = source_job / "slice_review" / "exclusions.json"
+    if src.is_file():
+        shutil.copy2(src, dst)
+    elif not dst.is_file():
+        dst.write_text("{}\n", encoding="utf-8")
+    log = {
+        "mode": "reuse",
+        "excludedCount": 0,
+        "byAspect": {},
+    }
+    try:
+        data = json.loads(dst.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            n = sum(
+                1
+                for v in data.values()
+                if (isinstance(v, dict) and v.get("excluded")) or v is True
+            )
+            log["excludedCount"] = n
+    except (OSError, json.JSONDecodeError):
+        pass
+    (review_dir / "review_log.json").write_text(
+        json.dumps(log, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 def manifest_has_rows(path: Path) -> bool:
     """True if train_manifest.jsonl exists and has at least one non-empty line."""
     if not path.is_file():
@@ -627,6 +693,11 @@ def main() -> int:
         default="silence",
         help="Raw-mode slicer: silence (pydub dBFS) or silero (Silero VAD)",
     )
+    parser.add_argument(
+        "--reuse-from-job",
+        default="",
+        help="Past studio_jobs folder: reuse exclusions and skip preprocess",
+    )
     args = parser.parse_args()
 
     irodori = Path(args.irodori_root).resolve()
@@ -694,6 +765,12 @@ def main() -> int:
     outputs_root.mkdir(parents=True, exist_ok=True)
     print(f"JOB_DIR={job_dir}", flush=True)
     print(f"OUTPUTS_ROOT={outputs_root}", flush=True)
+    merge_source_paths(
+        job_dir,
+        inputDir=str(input_dir),
+        inputMode=args.input_mode,
+        speakerName=speaker,
+    )
     print(f"VOCAL_SEPARATE={'1' if vocal_separate else '0'}", flush=True)
     if vocal_separate:
         print(f"VOCAL_MODEL={vocal_model}", flush=True)
@@ -713,6 +790,7 @@ def main() -> int:
         ):
             print("SKIP separate_vocals (already done)", flush=True)
             emit_progress(step=step, total=total, name=name, fraction=1.0)
+            merge_source_paths(job_dir, vocalsDir=str(vocals_dir))
             return vocals_dir
         assert separator_model_dir is not None
         run(
@@ -734,7 +812,111 @@ def main() -> int:
             name=name,
         )
         mark_done(job_dir, "separate_vocals")
+        merge_source_paths(job_dir, vocalsDir=str(vocals_dir))
         return vocals_dir
+
+    reuse_source = (
+        Path(strip_path_quotes(args.reuse_from_job)).resolve()
+        if args.reuse_from_job.strip()
+        else None
+    )
+    if reuse_source is not None:
+        sliced_dir = input_dir
+        if not dir_has_wavs(sliced_dir) and not list_audio_files(sliced_dir):
+            print(
+                f"ERROR: no wav clips in reuse sliced folder: {sliced_dir}",
+                file=sys.stderr,
+            )
+            return 1
+        if not reuse_source.is_dir():
+            print(
+                f"ERROR: reuse-from-job not found: {reuse_source}",
+                file=sys.stderr,
+            )
+            return 1
+        merge_source_paths(
+            job_dir,
+            inputDir=str(reuse_source),
+            inputMode="reuse",
+            speakerName=speaker,
+            slicedDir=str(sliced_dir.resolve()),
+            reuseFromJob=str(reuse_source),
+        )
+        import_reuse_exclusions(reuse_source, job_dir)
+        mark_done(job_dir, "prepare_sliced")
+        mark_done(job_dir, "separate_vocals")
+        mark_done(job_dir, "to_wav")
+        mark_done(job_dir, "slice")
+        mark_done(job_dir, "speed")
+        mark_done(job_dir, "autofix")
+        mark_done(job_dir, "review")
+        total = 3
+        print("STEP 1/3 dataset", flush=True)
+        if is_done(job_dir, "dataset") and dataset_jsonl.is_file():
+            print("SKIP dataset (already done)", flush=True)
+            emit_progress(step=1, total=total, name="dataset", fraction=1.0)
+        else:
+            excl = job_dir / "slice_review" / "exclusions.json"
+            cmd_ds = [
+                str(py),
+                str(studio_py / "preprocess_dataset.py"),
+                "--sliced-dir",
+                str(sliced_dir),
+                "--output-jsonl",
+                str(dataset_jsonl),
+            ]
+            if excl.is_file():
+                cmd_ds.extend(["--exclusions-json", str(excl)])
+            run(
+                cmd_ds,
+                cwd=irodori,
+                step=1,
+                total=total,
+                name="dataset",
+            )
+            mark_done(job_dir, "dataset")
+
+        run_prepare_manifest(
+            py=py,
+            studio_py=studio_py,
+            irodori=irodori,
+            job_dir=job_dir,
+            dataset_jsonl=dataset_jsonl,
+            manifest=manifest,
+            latent_dir=latent_dir,
+            device=args.device,
+            step=2,
+            total=total,
+        )
+
+        print("STEP 3/3 train", flush=True)
+        run(
+            [
+                str(py),
+                str(irodori / "train.py"),
+                "--config",
+                args.config,
+                "--init-checkpoint",
+                str(Path(args.init_checkpoint).resolve()),
+                "--manifest",
+                str(manifest),
+                "--output-dir",
+                str(output_dir),
+            ],
+            cwd=irodori,
+            step=3,
+            total=total,
+            name="train",
+        )
+        mark_done(job_dir, "train")
+        final_embed = output_dir / "checkpoint_final.speaker.safetensors"
+        print(f"DONE: speaker={speaker}", flush=True)
+        print(f"EMBED={final_embed}", flush=True)
+        if final_embed.is_file():
+            print(f"EMBED_OK={final_embed}", flush=True)
+        else:
+            print(f"WARN: expected embed not found: {final_embed}", flush=True)
+        return 0
 
     if args.input_mode == "sliced":
         # prepare (or separate) → speed → autofix → review → dataset → prepare_manifest → train
@@ -753,6 +935,7 @@ def main() -> int:
                     pass
                 else:
                     sliced_dir = input_dir
+                merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
             else:
                 sliced_dir = ensure_sliced_wavs(
                     py=py,
@@ -764,7 +947,7 @@ def main() -> int:
                     total=total,
                 )
                 mark_done(job_dir, "prepare_sliced")
-
+                merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
 
         # --- 2 speed ---
         sliced_dir = apply_speed_step(
@@ -777,6 +960,7 @@ def main() -> int:
             step=2,
             total=total,
         )
+        merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
 
         # --- 3 autofix ---
         sliced_dir = apply_autofix_step(
@@ -789,6 +973,7 @@ def main() -> int:
             step=3,
             total=total,
         )
+        merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
 
         # --- 4 review ---
         pause = apply_review_step(
@@ -805,6 +990,7 @@ def main() -> int:
             total=total,
         )
         if pause:
+            merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
             return 0
 
         # --- 5 dataset ---
@@ -889,6 +1075,7 @@ def main() -> int:
                         wav_dir = input_dir
             elif all_wav:
                 wav_dir = input_dir
+                merge_source_paths(job_dir, wavDir=str(wav_dir.resolve()))
                 print(
                     f"SKIP to_wav: {len(audio_files)} file(s) already wav → using {wav_dir}",
                     flush=True,
@@ -901,6 +1088,7 @@ def main() -> int:
                     detail=f"{len(audio_files)} wav(s)",
                 )
                 mark_done(job_dir, "to_wav")
+                merge_source_paths(job_dir, wavDir=str(wav_dir.resolve()))
             else:
                 run(
                     [
@@ -917,6 +1105,7 @@ def main() -> int:
                     name="to_wav",
                 )
                 mark_done(job_dir, "to_wav")
+                merge_source_paths(job_dir, wavDir=str(wav_dir.resolve()))
 
         # --- 2 slice ---
         print("STEP 2/8 slice", flush=True)
@@ -943,6 +1132,7 @@ def main() -> int:
                 name="slice",
             )
             mark_done(job_dir, "slice")
+            merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
 
 
         # --- 3 speed ---
@@ -956,6 +1146,7 @@ def main() -> int:
             step=3,
             total=total,
         )
+        merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
 
         # --- 4 autofix ---
         sliced_dir = apply_autofix_step(
@@ -968,6 +1159,7 @@ def main() -> int:
             step=4,
             total=total,
         )
+        merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
 
         # --- 5 review ---
         pause = apply_review_step(
@@ -984,6 +1176,7 @@ def main() -> int:
             total=total,
         )
         if pause:
+            merge_source_paths(job_dir, slicedDir=str(sliced_dir.resolve()))
             return 0
 
         # --- 6 dataset ---

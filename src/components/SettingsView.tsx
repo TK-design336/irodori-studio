@@ -23,6 +23,7 @@ import {
   generateCompactLinesOf,
   importAsrBreakOf,
   asrModelOf,
+  normalizeIrodoriVersion,
   v4ModelOf,
 } from "../types";
 import {
@@ -75,7 +76,25 @@ const PATH_FIELDS: Array<[PathKey, string, boolean]> = [
 ];
 
 function normalizeVersion(v: string | undefined): IrodoriVersion {
-  return v === "v4" ? "v4" : "v3";
+  return normalizeIrodoriVersion(v);
+}
+
+function emptyPaths(): VersionPathSettings {
+  return {
+    irodoriRoot: "",
+    checkpointPath: "",
+    outputsRoot: "",
+    pythonExe: "",
+  };
+}
+
+function pathsForVersion(
+  settings: AppSettings,
+  ver: IrodoriVersion,
+): VersionPathSettings {
+  if (ver === "v5") return settings.pathsV5 ?? emptyPaths();
+  if (ver === "v4") return settings.pathsV4;
+  return settings.pathsV3;
 }
 
 function movePart(
@@ -154,9 +173,9 @@ function applyInferredPaths(
     pythonExe: inferred.pythonExe,
     checkpointPath: inferred.checkpointPath,
   };
-  return ver === "v4"
-    ? { ...draft, v4Model: "rf", pathsV4: next }
-    : { ...draft, pathsV3: next };
+  if (ver === "v5") return { ...draft, pathsV5: next };
+  if (ver === "v4") return { ...draft, v4Model: "rf", pathsV4: next };
+  return { ...draft, pathsV3: next };
 }
 
 export function SettingsView({
@@ -250,9 +269,7 @@ export function SettingsView({
   useEffect(() => {
     if (!firstSetup) return;
     const ver = normalizeVersion(settings.irodoriVersion);
-    const root = (
-      ver === "v4" ? settings.pathsV4 : settings.pathsV3
-    ).irodoriRoot.trim();
+    const root = pathsForVersion(settings, ver).irodoriRoot.trim();
     if (!root) return;
     let cancelled = false;
     void invoke<InferredPaths>("infer_engine_paths", {
@@ -274,7 +291,7 @@ export function SettingsView({
 
   const version = normalizeVersion(draft.irodoriVersion);
   const v4Model = v4ModelOf(draft);
-  const editingPaths = version === "v4" ? draft.pathsV4 : draft.pathsV3;
+  const editingPaths = pathsForVersion(draft, version);
   const checkpointValue =
     version === "v4" && v4Model === "mf"
       ? (draft.checkpointV4Mf ?? "")
@@ -289,6 +306,7 @@ export function SettingsView({
         irodoriVersion: draft.irodoriVersion,
         pathsV3: draft.pathsV3,
         pathsV4: draft.pathsV4,
+        pathsV5: draft.pathsV5,
         v4Model: draft.v4Model,
         checkpointV4Mf: draft.checkpointV4Mf,
         modelPrecision: draft.modelPrecision,
@@ -301,6 +319,7 @@ export function SettingsView({
         irodoriVersion: settings.irodoriVersion,
         pathsV3: settings.pathsV3,
         pathsV4: settings.pathsV4,
+        pathsV5: settings.pathsV5,
         v4Model: settings.v4Model,
         checkpointV4Mf: settings.checkpointV4Mf,
         modelPrecision: settings.modelPrecision,
@@ -395,12 +414,14 @@ export function SettingsView({
   /** Version switch applies immediately — learning/generation use saved settings. */
   const setVersion = (next: IrodoriVersion) => {
     if (normalizeVersion(draft.irodoriVersion) === next) return;
-    const merged: AppSettings = { ...draft, irodoriVersion: next };
+    const merged: AppSettings = {
+      ...draft,
+      irodoriVersion: next,
+      pathsV5: draft.pathsV5 ?? emptyPaths(),
+    };
     setDraft(merged);
     if (firstSetup) {
-      const root = (
-        next === "v4" ? merged.pathsV4 : merged.pathsV3
-      ).irodoriRoot.trim();
+      const root = pathsForVersion(merged, next).irodoriRoot.trim();
       if (root) void inferFromRoot(root, next);
       return;
     }
@@ -412,6 +433,10 @@ export function SettingsView({
       const ver = normalizeVersion(d.irodoriVersion);
       if (ver === "v4" && key === "checkpointPath" && v4ModelOf(d) === "mf") {
         return { ...d, checkpointV4Mf: value };
+      }
+      if (ver === "v5") {
+        const base = d.pathsV5 ?? emptyPaths();
+        return { ...d, pathsV5: { ...base, [key]: value } };
       }
       if (ver === "v4") {
         return { ...d, pathsV4: { ...d.pathsV4, [key]: value } };
@@ -548,16 +573,28 @@ export function SettingsView({
             >
               Irodori TTS v4
             </button>
+            <button
+              type="button"
+              role="tab"
+              className={version === "v5" ? "active" : ""}
+              aria-selected={version === "v5"}
+              disabled={busy}
+              onClick={() => setVersion("v5")}
+            >
+              Irodori TTS v5
+            </button>
           </div>
           <p className="hint">
             版タブを押した時点でエンジン切替は保存されます（学習・生成は保存済み版を使用）。
-            v3 / v4 はパス・Embedding が非互換です。下のパス項目を変えたあとは「保存」が必要です。
+            v3 / v4 / v5 はパス・Embedding が非互換です。下のパス項目を変えたあとは「保存」が必要です。
           </p>
           <p className="hint">
             学習 YAML:{" "}
-            {version === "v4"
-              ? "configs/train_v4_small_speaker_inversion.yaml"
-              : "configs/train_500m_v3_speaker_inversion.yaml"}
+            {version === "v5"
+              ? "configs/train_v5_small_speaker_inversion.yaml"
+              : version === "v4"
+                ? "configs/train_v4_small_speaker_inversion.yaml"
+                : "configs/train_500m_v3_speaker_inversion.yaml"}
           </p>
           <label>
             ボーカル分離モデル（学習前処理）
@@ -653,7 +690,9 @@ export function SettingsView({
                 <span className="hint">
                   {version === "v4" && v4Model === "mf"
                     ? "v4.1 MF のチェックポイントを探します。"
-                    : "Hugging Face キャッシュ（.cache/huggingface/hub/models--Aratako--…/snapshots/リビジョン/model.safetensors）を優先します。v4 は v4.1 を先に探します。"}
+                    : version === "v5"
+                      ? "Hugging Face キャッシュの v5-Small（Aratako/Irodori-TTS-v5-Small）を優先します。"
+                      : "Hugging Face キャッシュ（.cache/huggingface/hub/models--Aratako--…/snapshots/リビジョン/model.safetensors）を優先します。v4 は v4.1 を先に探します。"}
                 </span>
               ) : null}
               <div className="row">
