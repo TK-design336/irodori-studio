@@ -1540,7 +1540,7 @@ export function TrainView({
                 }
               />
             </label>
-            {inputMode !== "reuse" && reviewMode === "auto" && (
+            {reviewMode === "auto" && (
               <>
                 <div className="slice-review-settings-grid">
                   <label>
